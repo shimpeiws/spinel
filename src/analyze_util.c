@@ -5741,6 +5741,11 @@ static int method_obj_lookup(Compiler *c, int node, int *cls, int *sg) {
   {
     const char *nm0 = nt_str(nt, node, "name");
     if (nm0 && sp_streq(nm0, "instance_method")) {
+      /* a name desugar_builtin_method_obj retargeted at a top-level __bam_
+         wrapper (a builtin instance method of the class the receiver names)
+         is no method of the class: resolve it top-level as `method` does */
+      if (strncmp(sym, "__bam_", 6) == 0)
+        return call_target(c, node, -1, sym, CT_CAPTURE | CT_TOP, NULL);
       const char *rn = (recv >= 0 && (nt_kind(nt, recv) == NK_ConstantReadNode ||
                                       nt_kind(nt, recv) == NK_ConstantPathNode))
                        ? nt_str(nt, recv, "name") : NULL;

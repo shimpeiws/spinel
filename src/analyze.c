@@ -12076,9 +12076,12 @@ static int desugar_builtin_method_obj(Compiler *c) {
     NodeKind ty_k = nt_kind(nt, id);
     if (ty_k != NK_CallNode) continue;
     const char *nm = nt_str(nt, id, "name");
-    if (!nm || !sp_streq(nm, "method")) continue;
+    /* Module#instance_method(:sym) on a class constant captures the same
+       builtin the class's instances' `method` would, unbound */
+    int imcap = nm && sp_streq(nm, "instance_method");
+    if (!nm || !(sp_streq(nm, "method") || imcap)) continue;
     int recv = nt_ref(nt, id, "receiver");
-    if (recv < 0) {
+    if (recv < 0 && !imcap) {
       /* receiverless method(:Integer) etc.: a Kernel builtin has no C target
          for the bound-method fn slot, so synthesize a forwarding top-level
          def and retarget the symbol at it (`def __bam_N(__bam_r) = Integer(__bam_r)`).
@@ -12183,7 +12186,7 @@ static int desugar_builtin_method_obj(Compiler *c) {
     const char *sym = method_sym_arg(c, id);
     if (!sym || !sym[0] || sym[0] == '_') continue;   /* already rewritten / internal */
     if (nt_int(nt, id, "user_method_call", 0)) continue;   /* the program's own method: no wrapper */
-    if (bam_split_user_method(c, id, recv, sym)) { changed = 1; continue; }
+    if (!imcap && bam_split_user_method(c, id, recv, sym)) { changed = 1; continue; }
     /* a binary operator method (5.method(:+)) gets a 2-param wrapper below,
        a unary one (5.method(:-@)) the 1-param wrapper of a method that takes
        no argument; other non-letter syms have no wrapper shape */
@@ -12198,17 +12201,48 @@ static int desugar_builtin_method_obj(Compiler *c) {
       for (int k = 0; !binop && BAM_UNOPS[k]; k++) if (sp_streq(sym, BAM_UNOPS[k])) { unop = 1; break; }
       if (!binop && !unop) continue;
     }
-    TyKind rt = infer_type(c, recv);
+    int accessor = 0;     /* the wrapper stands for an accessor */
+    int attr_decl = -1;   /* the attr_* call an accessor's wrapper stands for */
+    int owner_ci = -1;    /* the class declaring it, its Method's #owner */
+    const char *sub_bcls = NULL;   /* a builtin subclass's instance: the builtin whose method the name is */
+    TyKind rt;
+    if (imcap) {
+      /* Klass.instance_method(:sym): the receiver names the class whose
+         INSTANCE method sym is, so the wrapper's __bam_r is one of its
+         instances (infer_builtin_self's self kind), not the class value. A
+         def of the name the class's chain has at the capture is the
+         capture's by the resolved path; a name no builtin answers keeps
+         the capture's gap and NameError */
+      NodeKind rk = recv >= 0 ? nt_kind(nt, recv) : NK_NONE;
+      int k = (rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) ? class_recv_static_ci(c, recv) : -1;
+      /* a top-level builtin class no other reference made a class of yet:
+         make it, as a singleton reopen of one does (singleton_const_class) */
+      if (k < 0) {
+        const char *kn = rk == NK_ConstantReadNode ||
+                         (rk == NK_ConstantPathNode && nt_ref(nt, recv, "parent") < 0)
+                         ? key_name(c, recv) : NULL;
+        if (kn && (is_builtin_class_name(kn) || is_builtin_module_const_name(kn))) {
+          comp_class_new(c, kn, -1);
+          k = c->nclasses - 1;
+        }
+      }
+      if (k < 0 || k >= c->nclasses || call_target(c, id, k, sym, CT_CAPTURE, NULL) >= 0) continue;
+      /* a user class keeps the capture's own resolution: an accessor of it
+         binds at the bind site the way `Klass.instance_method(:m).bind_call`
+         lowers, where a __bam_ wrapper cannot reach */
+      if (!c->classes[k].is_builtin_const) continue;
+      int bid = builtin_class_id(c->classes[k].name);
+      if (!bid || !builtin_id_has_instance_method(bid, sym)) continue;
+      rt = infer_builtin_self(c, k);
+      sub_bcls = c->classes[k].name;
+    }
+    else rt = infer_type(c, recv);
     /* A user-object receiver whose sym is an attr/struct accessor with NO real
        def has no callable target (accessors inline at the call site), so
        method(:attr) / method(:attr=) would fail. Synthesize the same __bam_
        wrapper whose body `__bam_r.attr` (or `__bam_r.attr = __bam_a`) inlines
        the accessor -- a writer takes the binop-style 2-param shape. A real def
        is already handled via the resolved-target path (#3110 follow-up). */
-    int accessor = 0;     /* the wrapper stands for an accessor */
-    int attr_decl = -1;   /* the attr_* call an accessor's wrapper stands for */
-    int owner_ci = -1;    /* the class declaring it, its Method's #owner */
-    const char *sub_bcls = NULL;   /* a builtin subclass's instance: the builtin whose method the name is */
     if (ty_is_object(rt)) {
       int ocid = ty_object_class(rt);
       int obj_accessor = 0;
@@ -12295,7 +12329,12 @@ static int desugar_builtin_method_obj(Compiler *c) {
       /* the Method captured on a receiver is the receiver's class's own where its builtin has the name; a top-level def
          of the name is Object's private method, behind it (`5.method(:succ)` beside a `def succ`), and wins only where
          nothing in front answers */
-      bown = bcls && !bool_op && (builtin_method_known(bcls, sym) || builtin_comparable_owns(bcls, sym) ||
+      /* (the arity facts `builtin_method_known` reads list only some classes --
+         IO's instance methods are under File's call-count rows, not the
+         Method#arity column -- so a builtin class the method tables prove
+         answers sym (sub_bcls) counts on its own) */
+      bown = bcls && !bool_op && (builtin_method_known(bcls, sym) || sub_bcls ||
+             builtin_comparable_owns(bcls, sym) ||
              builtin_numeric_owns(bcls, sym) || builtin_enumerable_owns(bcls, sym) || builtin_object_method_known(sym));
       MethodLookup rml = { .def_class = -1 };
       if (!main_sg && !bown && (call_target(c, id, -1, sym, CT_TOP | CT_CAPTURE, &rml) >= 0 || rml.kind == ML_OBJECT)) continue;
@@ -12310,7 +12349,17 @@ static int desugar_builtin_method_obj(Compiler *c) {
       cmp_only = bcls && !builtin_method_known(bcls, sym) && builtin_comparable_owns(bcls, sym);
       num_only = bcls && !builtin_method_known(bcls, sym) && builtin_numeric_owns(bcls, sym);
       owner_name = rt == TY_BOOL ? builtin_bool_method_owner(bool_cls, sym) : builtin_method_owner(bcls, sym);
+      /* the arity column names no IO family method (they are File's
+         call-count rows): the method tables still name sym's owner and the
+         accepted-count row its arity */
+      if (!owner_name && sub_bcls) owner_name = builtin_super_owner(bcls, sym, 0);
       if (bcls && builtin_method_arity(bcls, sym, &sym_arity)) have_arity = 1;
+      else if (sub_bcls) {
+        int mn = -1, mx = -1;
+        const char *le = NULL, *he = NULL;
+        builtin_class_arity_spec(io_family_name(bcls) ? "File" : bcls, sym, &mn, &mx, &le, &he);
+        if (mn >= 0) { sym_arity = mx >= 0 && mn == mx ? mn : -1; have_arity = 1; }
+      }
       else if (cmp_only) { sym_arity = builtin_comparable_arity(sym); have_arity = 1; }
       else if (num_only && builtin_numeric_arity(sym, &sym_arity)) have_arity = 1;
       else if (bcls && builtin_enumerable_owns(bcls, sym) && builtin_enumerable_arity(sym, &sym_arity)) have_arity = 1;

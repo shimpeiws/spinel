@@ -1,0 +1,12 @@
+UnboundMethod
+:close
+IO
+0
+true
+Kernel
+IO
+String
+-1
+NameError: true
+NoMethodError: true
+"AB"

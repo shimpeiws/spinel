@@ -2435,14 +2435,24 @@ static void emit_bm_self_keep_close(Compiler *c, int recv, int set_cls, TyKind s
    ride the Method arms; #bind supplies the self (#2676). */
 static void emit_unbound_capture(Compiler *c, int id, int umi, Buf *b) {
   const char *pp = proc_params_arg(method_proc_params(c, umi));
+  /* the same identity key a bound Method of the builtin carries
+     (method_builtin_ident): each capture makes its own wrapper, whose
+     address cannot say that two UnboundMethods are one method */
+  char uidb[256];
+  const char *uident = method_builtin_ident(c, id, umi, 1, uidb, sizeof uidb);
+  if (uident) buf_puts(b, "sp_bm_set_group(sp_bm_set_ident(");
   if (pp) buf_puts(b, "sp_bm_set_proc_params(");
+  /* a synthesized __bam_N forwarder is an implementation detail: the name
+     the UnboundMethod reports is the builtin's own, as Method#name does */
+  const char *usym = method_sym_arg(c, id);
+  const char *udisp = usym && strncmp(usym, "__bam_", 6) == 0 ? bam_builtin_sym(c, umi, usym) : usym;
   buf_puts(b, "sp_bm_set_unbound(sp_bm_set_thunk(sp_bm_set_abi(sp_bound_method_new_d(NULL, SP_BM_SELF_NONE, (sp_int)(uintptr_t)&");
   buf_puts(b, mc_method(c, &c->scopes[umi]));
   buf_puts(b, ", ");
-  emit_str_literal(b, method_sym_arg(c, id));
+  emit_str_literal(b, udisp);
   { int ar; if (method_scope_arity(c, umi, &ar)) buf_printf(b, ", (sp_int)%d", ar); else buf_puts(b, ", (sp_int)-1"); }
   buf_puts(b, ", ");
-  emit_method_desc_args(c, id, umi, -1, method_sym_arg(c, id), 1, 0, b);
+  emit_method_desc_args(c, id, umi, -1, udisp, 1, 0, b);
   buf_puts(b, ")");
   { char _s[8 * 64 + 1]; int _fx = 0, _rs = 0, _rt = 0, _pf = 0, _prt = 0;
     int _ab = method_legacy_int_abi(c, umi, 0, _s, sizeof _s, &_fx, &_rs, &_rt);
@@ -2453,6 +2463,11 @@ static void emit_unbound_capture(Compiler *c, int id, int umi, Buf *b) {
     emit_bm_abi_args(b, "0", _ab, _s, _fx, _rs, _ab ? _rt : _prt, _pa, _pf, _th, _tmin, _tmax); }
   buf_puts(b, ")");
   if (pp) buf_printf(b, ", %s)", pp);
+  if (uident) {
+    buf_puts(b, ", ");
+    emit_str_literal(b, uident);
+    buf_printf(b, "), NULL, (sp_int)%uu)", builtin_name_group_hash(strchr(uident, '#') + 1));
+  }
 }
 static int emit_method_obj_target(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, int capture, const char *captured_name) {
   /* Klass.instance_method(:sym) -> the unbound object (emit_unbound_capture) */

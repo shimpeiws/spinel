@@ -9,4 +9,19 @@ String
 -1
 NameError: true
 NoMethodError: true
+Method
+:upcase
+String
+-1
 "AB"
+true
+false
+TypeError-int
+TypeError-ary
+nil
+true
+nil
+true
+"OK"
+3
+42

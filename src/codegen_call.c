@@ -2771,6 +2771,13 @@ int method_scope_arity(Compiler *c, int target, int *out) {
        has that def's arity */
     int rd = cplan_bam_reopen_target(c, target);
     if (rd >= 0) return method_scope_arity(c, rd, out);
+    /* ...and one whose maker stamped the builtin's arity (bam_arity):
+       the list below would count the wrapper's plumbing, which under-
+       reports where the sites ask for no argument and, where the record
+       cannot tell the wrapper stands for the builtin or a reopen's def
+       (-2), is the best answer it has */
+    int ba = nt_int(nt, dn, "bam_arity", -99);
+    if (ba != -99) { *out = ba; return 1; }
     int bn = 0;
     const int *bb = nt_arr(nt, c->scopes[target].body, "body", &bn);
     if (bn >= 1 && bb && nt_kind(nt, bb[0]) == NK_CallNode &&
@@ -35334,16 +35341,102 @@ void emit_bound_method_call(Compiler *c, int id, int recv, int target, Buf *b) {
   free(cast.p); free(args.p);
 }
 
-/* Whether obj, of static type `ot`, cannot be bound to the instance method
-   `target`: CRuby binds only an instance of the method's owner or of a
-   subclass of it, and anything to a module's method. */
-int bind_owner_mismatch(Compiler *c, int target, TyKind ot) {
+/* The class or module a builtin's or an accessor's `__bam_` wrapper stands
+   for, for the name the bind refusal and the bind's tests give: the
+   wrapper's own `class_id` is -1 (its scope is a top-level def), so its
+   owner comes off the record (bam_owner_ci, or bam_owner's name). */
+const char *bind_owner_name(Compiler *c, int target) {
+  int cid = c->scopes[target].class_id;
+  if (cid >= 0) return c->classes[cid].name;
+  const char *own = NULL;
+  int oci = bam_owner(c, target, &own);
+  if (oci >= 0) return c->classes[oci].name;
+  return own ? own : "Object";
+}
+
+/* Whether a value of static type `ot` is an instance of the builtin class or
+   module `own`, as `um.bind` asks of it: the ancestors its class's chain
+   names include own (CRuby's lookup order, builtin_ancestor_at), a user
+   class's by the builtin above its chain root and the modules it mixes in.
+   What the type cannot tell (a poly or untracked value) is an instance:
+   nothing here may refuse a value it cannot disprove. */
+static int bind_arg_isa_builtin(Compiler *c, int arg, TyKind ot, const char *own) {
+  if (sp_streq(own, "Object") || sp_streq(own, "BasicObject")) return 1;
+  if (sp_streq(own, "Kernel"))
+    return !ty_is_object(ot) || !class_is_blank_slate(c, ty_object_class(ot));
+  const char *an = NULL;   /* the nearest builtin above the arg's class */
+  if (ty_is_object(ot)) {
+    int a = ty_object_class(ot);
+    /* the id is the builtin row's own (negative: String's, Object's ...),
+       the struct and data sentinels apart */
+    int bp = class_builtin_parent(c, a);
+    an = bp == -145 ? "Struct" : bp == -146 ? "Data" : NULL;
+    for (int i = 0; !an && builtin_class_at(i); i++)
+      if (builtin_class_at(i)->id == bp) an = builtin_class_at(i)->name;
+    /* a user class can mix the module `own` names in */
+    int mci = comp_class_index(c, own);
+    if (mci >= 0 && comp_class_is_module(c, &c->classes[mci]) && class_mixes_in(c, a, mci, 0)) return 1;
+  }
+  else {
+    /* a literal's class is concrete where its static type is not: the
+       element kinds of `[]` are unfixed, but the value is an Array */
+    if (ot == TY_POLY || ot == TY_UNKNOWN) {
+      switch (nt_kind(c->nt, arg)) {
+      case NK_ArrayNode:  an = "Array";   break;
+      case NK_HashNode:   an = "Hash";    break;
+      case NK_StringNode: case NK_XStringNode:
+      case NK_InterpolatedStringNode: case NK_InterpolatedXStringNode:
+        an = "String"; break;
+      case NK_SymbolNode: case NK_InterpolatedSymbolNode:
+        an = "Symbol";  break;
+      case NK_IntegerNode: an = "Integer"; break;
+      case NK_FloatNode:  an = "Float";   break;
+      case NK_TrueNode:   an = "TrueClass";  break;
+      case NK_FalseNode:  an = "FalseClass"; break;
+      case NK_NilNode:    an = "NilClass";   break;
+      case NK_RangeNode:  an = "Range";   break;
+      default:
+        /* a poly or untracked value may be the instance at run time:
+           nothing here disproves it */
+        return 1;
+      }
+    }
+    an = an ? an : ot == TY_BOOL ? "TrueClass" : builtin_class_of_type(ot);
+    /* a value typed bool is a true or a false: the run answers which */
+    if (ot == TY_BOOL && (sp_streq(own, "TrueClass") || sp_streq(own, "FalseClass"))) return 1;
+  }
+  for (int i = 0; an; i++) {
+    const char *a = builtin_ancestor_at(an, i);
+    if (!a) break;
+    if (sp_streq(a, own)) return 1;
+  }
+  return 0;
+}
+
+/* Whether the argument `arg`, of static type `ot`, cannot be bound to the
+   instance method `target`: CRuby binds only an instance of the method's
+   owner or of a subclass of it, and anything to a module's method. */
+int bind_owner_mismatch(Compiler *c, int target, int arg, TyKind ot) {
   Scope *tm = &c->scopes[target];
   int cid = tm->class_id;
+  /* a __bam_ wrapper's scope sits at the top level: it stands for a method
+     of the owner it records (bam_owner), whose instances bind and whose
+     non-instances raise */
+  if (cid < 0) {
+    const char *own = NULL;
+    int oci = bam_owner(c, target, &own);
+    if (oci >= 0)
+      return !ty_is_object(ot) || !class_isa_user(c, ty_object_class(ot), oci);
+    if (own) return !bind_arg_isa_builtin(c, arg, ot, own);
+    return 0;
+  }
   /* (every object is an Object: a method of the program's Object binds to any) */
-  if (cid < 0 || tm->is_cmethod || comp_class_is_module(c, &c->classes[cid])) return 0;
+  if (tm->is_cmethod || comp_class_is_module(c, &c->classes[cid])) return 0;
   /* (a class under BasicObject only is no Object) */
   if (cid == comp_core_class(c, CORE_OBJECT)) return ty_is_object(ot) && class_is_blank_slate(c, ty_object_class(ot));
+  /* a builtin-typed value is concretely not an instance of a user class; a
+     poly or untracked one may be, which the run answers */
+  if (!ty_is_object(ot)) return ot != TY_POLY && ot != TY_UNKNOWN;
   return !class_isa_user(c, ty_object_class(ot), cid);
 }
 
@@ -35364,13 +35457,29 @@ void emit_bind_call(Compiler *c, int id, int target, const int *argv, int argc, 
   Scope *tm = &c->scopes[target];
   int cid = tm->class_id;
   TyKind ot = comp_ntype(c, argv[0]);
-  const char *cn = c->classes[cid].name;
-  if (bind_owner_mismatch(c, target, ot)) {
+  /* a builtin's __bam_ wrapper is a top-level def: the owner the argument
+     must be an instance of is the method it stands for's (bind_owner_name),
+     and its self is the wrapper's first parameter -- obj binds to it as
+     any other argument, so the whole argument run fills the call */
+  const char *cn = cid >= 0 ? c->classes[cid].name : bind_owner_name(c, target);
+  if (bind_owner_mismatch(c, target, argv[0], ot)) {
     emit_args_run(c, argv, argc);
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "sp_raise_cls(\"TypeError\", \"bind argument must be an instance of %s\");\n", cn);
     const char *dv = default_value_from_compiler(c, repr_of(c, id).as_ty);
     buf_puts(b, dv ? dv : "0");
+    return;
+  }
+  if (cid < 0) {
+    Buf args; memset(&args, 0, sizeof args);
+    emit_args_filled_argv(c, target, argv, argc, nt_ref(c->nt, id, "arguments"), "", &args);
+    emit_method_call_block(c, id, tm, 1, &args);
+    int is_void = method_is_void(tm);
+    if (is_void) buf_puts(b, "(");
+    buf_puts(b, mc_method(c, tm));
+    buf_printf(b, "(%s)", args.p ? args.p : "");
+    if (is_void) buf_printf(b, ", %s)", default_value_from_compiler(c, repr_of(c, id).as_ty));
+    free(args.p);
     return;
   }
   int value = c->classes[cid].is_value_type;
@@ -35557,7 +35666,28 @@ void emit_bind_call_boxed(Compiler *c, int id, int target, int kn, const char *s
    as it is where a site class owns the target (cplan_bind_call_rt_owner).
    Returns 0, emitting nothing, for any other call. */
 int emit_bind_call_target(Compiler *c, int id, int recv, int target, const int *argv, int argc, Buf *b) {
-  if (target < 0 || c->scopes[target].class_id < 0 || c->scopes[target].is_cmethod) return 0;
+  if (target < 0 || c->scopes[target].is_cmethod) return 0;
+  /* a __bam_ wrapper's scope sits at the top level, but the argument binds
+     to the instance type its first parameter takes: the direct call is the
+     wrapper's own, obj checked against the owner it stands for
+     (emit_bind_call, bind_owner_mismatch). A boxed or poly obj, or a nil
+     whose slot no wrapper parameter types, still takes no arm here. */
+  if (c->scopes[target].class_id < 0) {
+    if (!bam_builtin_sym(c, target, NULL) &&
+        !nt_int(c->nt, c->scopes[target].def_node, "bam_accessor", 0)) return 0;
+    /* a boxed receiver's wrapper takes its obj and its arguments in two
+       PolyArray holders: the direct call has no shape that fills them --
+       `u.bind(obj).call` goes through the Method, whose self slot does */
+    if (nt_int(c->nt, c->scopes[target].def_node, "bam_poly", 0)) return 0;
+    Repr ar = repr_of(c, argv[0]);
+    if (ar.kind == RK_BOXED || ar.kind == RK_VOBJ) return 0;
+    TyKind at = ar.as_ty;
+    if (at == TY_NIL || at == TY_POLY || at == TY_UNKNOWN ||
+        (at != TY_INT && at != TY_BOOL && at != TY_SYMBOL && at != TY_STRING &&
+         at != TY_STRBUF && !ty_is_object(at) && !needs_root(at))) return 0;
+    emit_bind_call(c, id, target, argv, argc, b);
+    return 1;
+  }
   /* (a target a site class owns, on the class value the call chains on:
      that value runs first and the arm checks obj against it) */
   int rk = cplan_bind_call_rt_owner(c, id);

@@ -12216,12 +12216,18 @@ static int desugar_builtin_method_obj(Compiler *c) {
       NodeKind rk = recv >= 0 ? nt_kind(nt, recv) : NK_NONE;
       int k = (rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) ? class_recv_static_ci(c, recv) : -1;
       /* a top-level builtin class no other reference made a class of yet:
-         make it, as a singleton reopen of one does (singleton_const_class) */
+         make it, as a singleton reopen of one does (singleton_const_class) --
+         only where sym is one it answers: a class made for a name it does not
+         have stays in the record as one the record never walked, and the
+         absent-name proof the capture's NameError wants (cu_name_absent) can
+         then say UNKNOWN of it */
       if (k < 0) {
         const char *kn = rk == NK_ConstantReadNode ||
                          (rk == NK_ConstantPathNode && nt_ref(nt, recv, "parent") < 0)
                          ? key_name(c, recv) : NULL;
-        if (kn && (is_builtin_class_name(kn) || is_builtin_module_const_name(kn))) {
+        int kb = kn && (is_builtin_class_name(kn) || is_builtin_module_const_name(kn))
+                 ? builtin_class_id(kn) : 0;
+        if (kb && builtin_id_has_instance_method(kb, sym)) {
           comp_class_new(c, kn, -1);
           k = c->nclasses - 1;
         }
@@ -12470,6 +12476,11 @@ static int desugar_builtin_method_obj(Compiler *c) {
     /* its #owner: the accessor's class, or the builtin's (bam_owner) */
     if (owner_ci >= 0) nt_node_set_int(nt, def, "bam_owner_ci", owner_ci + 1);
     else if (owner_name) nt_node_set_str(nt, def, "bam_owner", owner_name);
+    /* its Method#arity, where the fact resolved it: the wrapper's own
+       parameter list is call plumbing (a receiver and what the sites pass),
+       which under-reports where the sites ask for no argument
+       (method_scope_arity) */
+    if (have_arity) nt_node_set_int(nt, def, "bam_arity", sym_arity);
     /* the receiver's builtin classes and the Method's maker, which a
        reopen's def of the name answers for where it is live
        (cplan_bam_reopen_target) */

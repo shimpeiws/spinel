@@ -8536,7 +8536,13 @@ static int cu_name_absent(Compiler *c, int id, const char *cls, int ci, const ch
     nx = core_ancestor_step(p, &l);
     snprintf(an, sizeof an, "%.*s", (int)l, p);
     int slot = builtin_core_class_slot(an), ca = slot >= 0 ? comp_core_class(c, slot) : -1;
-    if (ca >= 0) none = elab_call_method(c, id, ca, name, 0, 0) == ELAB_NO;
+    /* a builtin-const class entry no reopen wrote (def_node < 0: one the
+       record keeps for its name's sake, that no body ever defined into)
+       holds exactly CRuby's table methods, which builtin_method_answers
+       already answered: its elab query can only say UNKNOWN of a name the
+       tables do not have */
+    if (ca >= 0 && !(c->classes[ca].is_builtin_const && c->classes[ca].def_node < 0))
+      none = elab_call_method(c, id, ca, name, 0, 0) == ELAB_NO;
   }
   if (framed) elab_plan_leave(c);
   return none;

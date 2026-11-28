@@ -306,6 +306,16 @@ static void emit_method_desc_literal(Compiler *c, int mn, int mi, int from, cons
     if (os >= 0 && c->scopes[os].class_id >= 0) { owci = c->scopes[os].class_id; ali = 1; }
   }
   int asg = 0, ah = mn >= 0 && !unbound ? method_obj_alias_owner(c, mn, &asg) : -1;
+  /* a builtin's __bam_ wrapper is a top-level def: its class_id is -1, and
+     the owner the Method renders is the one it stands for (bam_owner) */
+  int bam = 0;
+  if (owci < 0) {
+    const char *bn = NULL;
+    int boci = bam_owner(c, mi, &bn);
+    if (boci >= 0) { owci = boci; ow = method_desc_class_name(c, boci); }
+    else if (bn) ow = bn;
+    bam = bam_builtin_sym(c, mi, NULL) != NULL;
+  }
   if (owci >= 0) {
     ow = method_desc_class_name(c, owci);
     if (m->is_cmethod && om < 0) sep = '.';
@@ -325,14 +335,28 @@ static void emit_method_desc_literal(Compiler *c, int mn, int mi, int from, cons
   /* ...and a bound Method of an alias's copy names the receiver's class ahead of the def's */
   else if (ali && !unbound && rc >= 0 && rc != owci && (!m->is_cmethod || alias_orig_replaced(c, m, owci, orig)))
     buf_printf(&d, "%s(%s)", method_desc_class_name(c, rc), ow);
+  /* ...as does one bound to a subclass instance of the owner its wrapper
+     stands for (`S(String)`; the receiver's own class alone when it is the
+     owner's) */
+  else if (bam && !unbound && rc >= 0 && (owci < 0 || rc != owci))
+    buf_printf(&d, "%s(%s)", method_desc_class_name(c, rc), ow);
   else buf_puts(&d, ow);
   buf_printf(&d, "%c%s", sep, nm);
   /* a Method named apart from its def (an alias's) writes the def's name
      after its own, `C#bar(foo)(...)`, as CRuby does */
   if (orig && strcmp(orig, nm) != 0) buf_printf(&d, "(%s)", orig);
   buf_puts(&d, "(");
-  int native = nt_int(c->nt, m->def_node, "bam_native", 0);
-  for (int i = 0; i < m->nparams; i++) {
+  /* a builtin's wrapper's parameters are call plumbing (__bam_r and what
+     the sites pass): CRuby writes a C method's as `()`, `(*)`, or one `_`
+     a parameter for a fixed count, by the arity the fact resolved
+     (bam_arity, method_scope_arity) */
+  if (bam) {
+    int ba;
+    if (!method_scope_arity(c, mi, &ba) || ba < 0) buf_puts(&d, "*");
+    else for (int i = 0; i < ba; i++) buf_printf(&d, "%s_", i ? ", " : "");
+  }
+  else
+  for (int i = 0, native = nt_int(c->nt, m->def_node, "bam_native", 0); i < m->nparams; i++) {
     if (!m->pnames[i]) continue;
     if (i) buf_puts(&d, ", ");
     /* a method made of an accessor: its parameter has no name (`x=(_)`) */
@@ -848,45 +872,120 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
   int argc;
   const int *argv = call_args(nt, x->id, &argc);
   int mn2 = method_recv_node(c, recv);
-  if (t2 >= 0 && ty_is_object(comp_ntype(c, argv[0])) &&
-      bind_owner_mismatch(c, t2, comp_ntype(c, argv[0]))) {
+  if (t2 < 0) return 0;
+  TyKind ot = comp_ntype(c, argv[0]);
+  if (bind_owner_mismatch(c, t2, argv[0], ot)) {
     /* obj of another class: CRuby's TypeError, at bind time, whether or
        not the Method is ever called. It was bound and called as one. */
     buf_puts(b, "({ (void)(");
     emit_expr_for_effect(c, argv[0], b);
     buf_printf(b, "); sp_raise_cls(\"TypeError\", \"bind argument must be an instance of %s\"); (sp_BoundMethod *)NULL; })",
-               c->classes[c->scopes[t2].class_id].name);
+               bind_owner_name(c, t2));
     return 1;
   }
-  if (t2 >= 0 && ty_is_object(comp_ntype(c, argv[0]))) {
-    /* The constructor allocates: hold the fresh `obj` (`...bind(C.new)`)
-       in a rooted C temporary across it, or the only reference can be
-       swept. Same shape as the `.method` and `.to_proc` captures. */
-    int bt = ++g_tmp;
-    buf_printf(b, "({ void *_t%d = (void *)(", bt);
-    emit_expr(c, argv[0], b);
-    const char *pp = proc_params_arg(method_proc_params(c, t2));
-    buf_printf(b, "); SP_GC_ROOT(_t%d); ", bt);
-    if (pp) buf_puts(b, "sp_bm_set_proc_params(");
-    buf_printf(b, "sp_bm_set_thunk(sp_bm_set_abi(sp_bound_method_new_d(_t%d, SP_BM_SELF_OBJ, (sp_int)(uintptr_t)&", bt);
-    buf_puts(b, mc_method(c, &c->scopes[t2]));
+  /* the self a bound Method keeps, as the `.method` capture's table picks
+     it: a rooted pointer (an object, a builtin's box), a String handle,
+     or the scalar itself (an Integer, a Symbol, a true or false). A self
+     no slot represents -- a poly, a boxed or inline value, a nil whose
+     call the wrapper's parameter cannot type -- the bind still declines,
+     as it declined every non-object before. */
+  Repr rr = repr_of(c, argv[0]);
+  const char *self_kind = "SP_BM_SELF_NONE";
+  int self_is_str = 0, self_rooted = 0;
+  /* (the box a #receiver read back out of a container boxes the self by) */
+  TyKind self_box_ty = TY_UNKNOWN;
+  /* A boxed receiver's wrapper reads its self back out of a one-element
+     PolyArray, and the Method says so, as the `.method` capture holds it */
+  int bam_poly = c->scopes[t2].def_node >= 0 &&
+                 nt_int(nt, c->scopes[t2].def_node, "bam_poly", 0);
+  /* A __bam_N wrapper whose parameter takes the string object's face
+     reads its self as a sp_String *, so the self slot keeps that handle,
+     not the raw bytes pointer -- the `.method` capture's own arm above. */
+  int strbuf_self = !bam_poly && method_call_param_shift(c, x->id, t2) &&
+    repr_of_slot(c, scope_local(&c->scopes[t2], c->scopes[t2].pnames[0])).kind == RK_STRBUF;
+  if (bam_poly) { self_kind = "SP_BM_SELF_OBJ"; self_rooted = 1; }
+  else if (strbuf_self) { self_kind = "SP_BM_SELF_OBJ"; self_rooted = 1; self_box_ty = TY_STRBUF; }
+  else if (rr.as_ty == TY_STRING || rr.as_ty == TY_STRBUF) { self_kind = "SP_BM_SELF_STR"; self_is_str = 1; self_rooted = 1; }
+  else if ((ty_is_object(ot) || needs_root(rr.as_ty)) && rr.kind != RK_BOXED && rr.kind != RK_VOBJ) {
+    self_kind = "SP_BM_SELF_OBJ"; self_rooted = 1;
+    if (ty_is_array(rr.as_ty) || ty_is_hash(rr.as_ty)) self_box_ty = rr.as_ty;
+  }
+  else if (rr.as_ty == TY_BOOL && rr.kind != RK_BOXED) self_kind = "SP_BM_SELF_BOOL";
+  else if (rr.as_ty == TY_SYMBOL && rr.kind != RK_BOXED) self_kind = "SP_BM_SELF_SYM";
+  else if (rr.as_ty == TY_INT && rr.kind != RK_BOXED) self_kind = "SP_BM_SELF_INT";
+  else return 0;
+  /* The constructor allocates: hold the fresh `obj` (`...bind(C.new)`)
+     in a rooted C temporary across it, or the only reference can be
+     swept. Same shape as the `.method` and `.to_proc` captures. */
+  int bt = ++g_tmp;
+  buf_puts(b, "({ ");
+  if (bam_poly) {
+    /* the receiver rides the self slot inside a one-element PolyArray,
+       which the synthesized wrapper reads back as __bam_r[0] */
+    int tbr = ++g_tmp;
+    tbr = hold_operand(c, argv[0], TY_POLY, 1, tbr, 1, " ", b);
+    buf_printf(b, "void *_t%d = (void *)sp_PolyArray_new(); SP_GC_ROOT(_t%d);"
+                " sp_PolyArray_push((sp_PolyArray *)_t%d, _t%d); ", bt, bt, bt, tbr);
+  }
+  else {
+    buf_printf(b, "void *_t%d = (void *)(", bt);
+    if (strbuf_self) emit_strbuf_handle_of(c, argv[0], b);
+    else emit_expr(c, argv[0], b);
+    buf_puts(b, "); ");
+    if (self_rooted) buf_printf(b, "SP_GC_ROOT%s(_t%d); ", self_is_str ? "_STR" : "", bt);
+  }
+  const char *pp = proc_params_arg(method_proc_params(c, t2));
+  /* a synthesized __bam_N forwarder is an implementation detail: the name
+     the Method reports, and the identity two binds of one method share,
+     are the builtin's own (bam_sym, method_builtin_ident), as the unbound
+     capture stamps them */
+  const char *osym = bam_builtin_sym(c, t2, method_sym_arg(c, mn2));
+  char idb[256];
+  const char *ident = method_builtin_ident(c, mn2, t2, 0, idb, sizeof idb);
+  /* a held Method's receiver rides in the holder a new one of every bind:
+     the Method says so, and == / hash read the receiver inside it */
+  int held = bam_poly;
+  int set_cls = self_rooted && self_box_ty != TY_UNKNOWN;
+  if (set_cls) buf_puts(b, "sp_bm_set_self_cls(");
+  if (ident) buf_puts(b, "sp_bm_set_group(");
+  if (held) buf_puts(b, "sp_bm_set_held(");
+  if (ident) buf_puts(b, "sp_bm_set_ident(");
+  if (pp) buf_puts(b, "sp_bm_set_proc_params(");
+  buf_printf(b, "sp_bm_set_thunk(sp_bm_set_abi(sp_bound_method_new_d(_t%d, %s, (sp_int)(uintptr_t)&", bt, self_kind);
+  buf_puts(b, mc_method(c, &c->scopes[t2]));
+  buf_puts(b, ", ");
+  emit_str_literal(b, osym);
+  { int ar; if (method_scope_arity(c, t2, &ar)) buf_printf(b, ", (sp_int)%d", ar); else buf_puts(b, ", (sp_int)-1"); }
+  buf_puts(b, ", ");
+  emit_method_desc_args(c, mn2, t2, ty_is_object(ot) ? ty_object_class(ot) : -1, osym, 0, 0, b);
+  buf_puts(b, ")");
+  { char _s[8 * 64 + 1]; int _fx = 0, _rs = 0, _rt = 0, _pf = 0, _prt = 0;
+    int _ab = method_legacy_int_abi(c, t2, 1, _s, sizeof _s, &_fx, &_rs, &_rt);
+    int _pa = method_poly_abi(c, t2, 1, &_pf, &_prt);
+    int _tmin = 0, _tmax = 0;
+    const char *_th = emit_method_thunk(c, t2, 1, -1, &_tmin, &_tmax);
+    emit_bm_abi_args(b, "1", _ab, _s, _fx, _rs, _ab ? _rt : _prt, _pa, _pf, _th, _tmin, _tmax); }
+  if (pp) buf_printf(b, ", %s)", pp);
+  if (ident) {
     buf_puts(b, ", ");
-    emit_str_literal(b, method_sym_arg(c, mn2));
-    { int ar; if (method_scope_arity(c, t2, &ar)) buf_printf(b, ", (sp_int)%d", ar); else buf_puts(b, ", (sp_int)-1"); }
-    buf_puts(b, ", ");
-    emit_method_desc_args(c, mn2, t2, -1, method_sym_arg(c, mn2), 0, 0, b);
+    emit_str_literal(b, ident);
     buf_puts(b, ")");
-    { char _s[8 * 64 + 1]; int _fx = 0, _rs = 0, _rt = 0, _pf = 0, _prt = 0;
-      int _ab = method_legacy_int_abi(c, t2, 1, _s, sizeof _s, &_fx, &_rs, &_rt);
-      int _pa = method_poly_abi(c, t2, 1, &_pf, &_prt);
-      int _tmin = 0, _tmax = 0;
-      const char *_th = emit_method_thunk(c, t2, 1, -1, &_tmin, &_tmax);
-      emit_bm_abi_args(b, "1", _ab, _s, _fx, _rs, _ab ? _rt : _prt, _pa, _pf, _th, _tmin, _tmax); }
-    if (pp) buf_printf(b, ", %s)", pp);
-    buf_puts(b, "; })");
-    return 1;
   }
-  return 0;
+  if (held) buf_puts(b, ")");
+  if (ident) buf_printf(b, ", NULL, (sp_int)%uu)", builtin_name_group_hash(strchr(ident, '#') + 1));
+  if (set_cls) {
+    /* (the temporary is a void *: a string-object handle is named as one,
+       so the box is the handle's own and nothing allocates before the
+       Method is rooted -- emit_bm_self_keep_close's shape) */
+    char st[48];
+    if (self_box_ty == TY_STRBUF) snprintf(st, sizeof st, "((sp_String *)_t%d)", bt);
+    else snprintf(st, sizeof st, "_t%d", bt);
+    buf_puts(b, ", (");
+    emit_boxed_text(c, self_box_ty, st, b);
+    buf_puts(b, ").cls_id)");
+  }
+  buf_puts(b, "; })");
+  return 1;
 }
 
 /* Binding preserves the captured fn. The entry's target list supplies
@@ -1419,24 +1518,33 @@ int emit_op_method_arity(Compiler *c, const BopCtx *x, Buf *b) {
                      : mrt == TY_FLOAT ? "Float" : mrt == TY_SYMBOL ? "Symbol"
                      : ty_is_array(mrt) ? "Array" : ty_is_hash(mrt) ? "Hash"
                      : mrt == TY_RANGE ? "Range" : mrt == TY_TIME ? "Time" : NULL;
-    /* a builtin subclass's instance (`class S < String`) has an object type; its
+    /* a builtin subclass's instance (`class S < String`) has an object type,
+       and `Klass.instance_method(:sym)` a class value for a receiver: the
        wrapper names the builtin whose method it captured (bam_owner) */
-    if (!mcls && is_bam && c->scopes[target].def_node >= 0 && ty_is_object(mrt))
+    if (!mcls && is_bam && c->scopes[target].def_node >= 0 &&
+        (ty_is_object(mrt) || mrt == TY_CLASS))
       mcls = nt_str(nt, c->scopes[target].def_node, "bam_owner");
     int ba = 0, have_ba = 0;
-    if (msym && mcls && builtin_method_arity(mcls, msym, &ba)) have_ba = 1;
+    /* the arity its maker resolved is stamped on the wrapper (bam_arity):
+       the class-keyed table below cannot name an owner the arity column
+       leaves out (IO's methods are File's rows there) */
+    if (is_bam && c->scopes[target].def_node >= 0) {
+      int st = (int)nt_int(nt, c->scopes[target].def_node, "bam_arity", -99);
+      if (st != -99) { ba = st; have_ba = 1; }
+    }
+    if (!have_ba && msym && mcls && builtin_method_arity(mcls, msym, &ba)) have_ba = 1;
     /* Comparable's methods, which the class's own table leaves out */
-    else if (msym && mcls && builtin_comparable_owns(mcls, msym)) {
+    else if (!have_ba && msym && mcls && builtin_comparable_owns(mcls, msym)) {
       ba = builtin_comparable_arity(msym);
       have_ba = 1;
     }
     /* ...and Numeric's, which Integer's and Float's leave out */
-    else if (msym && mcls && builtin_numeric_owns(mcls, msym) && builtin_numeric_arity(msym, &ba)) have_ba = 1;
+    else if (!have_ba && msym && mcls && builtin_numeric_owns(mcls, msym) && builtin_numeric_arity(msym, &ba)) have_ba = 1;
     /* ...and Enumerable's, which Array's and Hash's leave out */
-    else if (msym && mcls && builtin_enumerable_owns(mcls, msym) && builtin_enumerable_arity(msym, &ba)) have_ba = 1;
+    else if (!have_ba && msym && mcls && builtin_enumerable_owns(mcls, msym) && builtin_enumerable_arity(msym, &ba)) have_ba = 1;
     /* A receiverless Kernel wrapper (`method(:String)`) has no receiver
        class; the builtin's real arity is keyed under "Kernel" (#4395). */
-    else if (is_bam && mrecv < 0 && msym && builtin_method_arity("Kernel", msym, &ba)) have_ba = 1;
+    else if (!have_ba && is_bam && mrecv < 0 && msym && builtin_method_arity("Kernel", msym, &ba)) have_ba = 1;
     if (have_ba) {
       /* evaluate for effect: the method()'s own receiver when the chain is
          inline (creating the bound method emits a non-void-castable

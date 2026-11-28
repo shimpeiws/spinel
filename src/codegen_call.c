@@ -34185,13 +34185,27 @@ int emit_method_tramp_fn(Compiler *c, Scope *tm, int shift, const char *fname,
       LocalVar *pp = tm->pnames[k] ? scope_local(tm, tm->pnames[k]) : NULL;
       if (!thunk_param_ok(c, pp ? pp->type : TY_INT)) tramp_declines = 1;
     }
-    if (!bind) tramp_declines = 1;
+    /* a bound builtin's wrapper rides the plain positional arm on the boxed
+       call as it does on a direct one: its self is _m->self and each
+       forwarded argument a slot in the channel, which is all the arm reads */
+    if (!bind && !bam_wrapper(tm)) tramp_declines = 1;
   }
   if (tramp_declines) {
     buf_puts(pb, "  sp_raise_cls(\"NoMethodError\", \"undefined method 'call' for an instance of Method\");\n");
     buf_puts(pb, "  return 0;\n}\n");
   }
   else {
+  /* the plain positional arm binds `args[k]` to the parameter after self:
+     a bound builtin's wrapper of a fixed count has nothing else to take,
+     so a call of another count is CRuby's ArgumentError at it */
+  if (!bind && bam_wrapper(tm)) {
+    nreq = nfixed = np - shift;
+    if (nreq > 0 || tm->rest_idx < 0) {
+      buf_puts(pb, "  ");
+      emit_arity_check(pb, "argc", nreq, nfixed, NULL);
+      buf_puts(pb, ";\n");
+    }
+  }
   if (bind) {
     /* The trailing argument is keywords when the call site passed it as
        keywords (_sp_proc_kwpos); a caller that does not say has a trailing
@@ -34509,7 +34523,7 @@ int emit_method_tramp_fn(Compiler *c, Scope *tm, int shift, const char *fname,
   /* The completed trampoline goes to g_procs after any nested proc
      definition emitted while building it (see mtp_body above). A thunk that
      would only raise is worth nothing: drop it. */
-  int binds = bind && !tramp_declines;
+  int binds = (bind || (boxed_src && bam_wrapper(tm))) && !tramp_declines;
   if (boxed_src && !binds) { free(mtp_body.p); return 0; }
   buf_puts(&g_procs, mtp_body.p ? mtp_body.p : "");
   free(mtp_body.p);
@@ -35358,12 +35372,16 @@ const char *bind_owner_name(Compiler *c, int target) {
    module `own`, as `um.bind` asks of it: the ancestors its class's chain
    names include own (CRuby's lookup order, builtin_ancestor_at), a user
    class's by the builtin above its chain root and the modules it mixes in.
-   What the type cannot tell (a poly or untracked value) is an instance:
-   nothing here may refuse a value it cannot disprove. */
+   Answers 1 for a proven instance, 0 for a proven non-instance and -1 where
+   the type cannot tell (a poly or untracked value is no literal): the run
+   checks it (emit_method_bind_target) -- what nothing disproves is no
+   instance either, bind(String) accepted a String receiver's sibling. */
 static int bind_arg_isa_builtin(Compiler *c, int arg, TyKind ot, const char *own) {
   if (sp_streq(own, "Object") || sp_streq(own, "BasicObject")) return 1;
-  if (sp_streq(own, "Kernel"))
-    return !ty_is_object(ot) || !class_is_blank_slate(c, ty_object_class(ot));
+  /* a module's UnboundMethod binds any receiver, its impl running on it:
+     CRuby's bind skips the kind_of? test for a T_MODULE owner entirely, so a
+     class under BasicObject only binds Kernel's too */
+  if (is_builtin_module_name(own)) return 1;
   const char *an = NULL;   /* the nearest builtin above the arg's class */
   if (ty_is_object(ot)) {
     int a = ty_object_class(ot);
@@ -35376,6 +35394,11 @@ static int bind_arg_isa_builtin(Compiler *c, int arg, TyKind ot, const char *own
     /* a user class can mix the module `own` names in */
     int mci = comp_class_index(c, own);
     if (mci >= 0 && comp_class_is_module(c, &c->classes[mci]) && class_mixes_in(c, a, mci, 0)) return 1;
+    /* and can sit under `own` in the program's own hierarchy: a user
+       subclass of a reopened builtin (`S2 < String` once `class String` is
+       reopened) chains to the class entry, which class_builtin_parent does
+       not name a builtin for */
+    if (mci >= 0 && class_isa_user(c, a, mci)) return 1;
   }
   else {
     /* a literal's class is concrete where its static type is not: the
@@ -35397,8 +35420,8 @@ static int bind_arg_isa_builtin(Compiler *c, int arg, TyKind ot, const char *own
       case NK_RangeNode:  an = "Range";   break;
       default:
         /* a poly or untracked value may be the instance at run time:
-           nothing here disproves it */
-        return 1;
+           nothing here disproves it, and nothing proves it either */
+        return -1;
       }
     }
     an = an ? an : ot == TY_BOOL ? "TrueClass" : builtin_class_of_type(ot);
@@ -35425,19 +35448,54 @@ int bind_owner_mismatch(Compiler *c, int target, int arg, TyKind ot) {
   if (cid < 0) {
     const char *own = NULL;
     int oci = bam_owner(c, target, &own);
-    if (oci >= 0)
-      return !ty_is_object(ot) || !class_isa_user(c, ty_object_class(ot), oci);
-    if (own) return !bind_arg_isa_builtin(c, arg, ot, own);
+    if (oci >= 0) {
+      /* a reopened builtin's class entry still names the builtin: its
+         values are instances of it (a String literal binds String's), which
+         the user-class test below would deny */
+      if (c->classes[oci].is_builtin_const)
+        return oci == comp_core_class(c, CORE_OBJECT)
+                 ? ty_is_object(ot) && class_is_blank_slate(c, ty_object_class(ot))
+                 : bind_arg_isa_builtin(c, arg, ot, c->classes[oci].name) == 0;
+      return !ty_is_object(ot) ? ot != TY_POLY && ot != TY_UNKNOWN
+                             : !class_isa_user(c, ty_object_class(ot), oci);
+    }
+    /* what the argument's type cannot tell is no mismatch: the bind site
+       tests it at run time (emit_method_bind_target) */
+    if (own) return bind_arg_isa_builtin(c, arg, ot, own) == 0;
     return 0;
   }
   /* (every object is an Object: a method of the program's Object binds to any) */
   if (tm->is_cmethod || comp_class_is_module(c, &c->classes[cid])) return 0;
   /* (a class under BasicObject only is no Object) */
   if (cid == comp_core_class(c, CORE_OBJECT)) return ty_is_object(ot) && class_is_blank_slate(c, ty_object_class(ot));
+  /* a reopened builtin's class entry still names the builtin: its values
+     are instances of it (a String literal binds String's), which the
+     user-class test below would deny */
+  if (c->classes[cid].is_builtin_const) return bind_arg_isa_builtin(c, arg, ot, c->classes[cid].name) == 0;
   /* a builtin-typed value is concretely not an instance of a user class; a
      poly or untracked one may be, which the run answers */
   if (!ty_is_object(ot)) return ot != TY_POLY && ot != TY_UNKNOWN;
   return !class_isa_user(c, ty_object_class(ot), cid);
+}
+
+/* The owner the bind site tests obj against at run time (emit_poly_isa_test
+   on the boxed obj): the class or module the __bam_ wrapper stands for,
+   where bind_arg_isa_builtin could prove neither answer. NULL where the
+   site's emit needs no test: a proven instance or non-instance (the latter
+   bind_owner_mismatch raises on), a module's own, which binds anything, or
+   an ownerless wrapper's. */
+const char *bind_runtime_check_owner(Compiler *c, int target, int arg, TyKind ot) {
+  int cid = c->scopes[target].class_id;
+  /* a def the capture pinned on a reopened builtin's class entry takes the
+     builtin's instance test too: a poly or untracked argument answers it
+     at run time */
+  if (cid >= 0)
+    return c->classes[cid].is_builtin_const && (ot == TY_POLY || ot == TY_UNKNOWN)
+             ? c->classes[cid].name : NULL;
+  const char *own = NULL;
+  int oci = bam_owner(c, target, &own);
+  if (oci >= 0) return ot == TY_POLY || ot == TY_UNKNOWN ? c->classes[oci].name : NULL;
+  return own && bind_arg_isa_builtin(c, arg, ot, own) == -1 ? own : NULL;
 }
 
 /* `um.bind_call(obj, args...)` on an UnboundMethod whose target is a known
@@ -35685,6 +35743,10 @@ int emit_bind_call_target(Compiler *c, int id, int recv, int target, const int *
     if (at == TY_NIL || at == TY_POLY || at == TY_UNKNOWN ||
         (at != TY_INT && at != TY_BOOL && at != TY_SYMBOL && at != TY_STRING &&
          at != TY_STRBUF && !ty_is_object(at) && !needs_root(at))) return 0;
+    /* an obj the record cannot prove an instance of the wrapper's owner:
+       the direct call has no arm that tests it first (`um.bind(obj).call`,
+       which checks it at run time, is the site that does) */
+    if (bind_runtime_check_owner(c, target, argv[0], comp_ntype(c, argv[0]))) return 0;
     emit_bind_call(c, id, target, argv, argc, b);
     return 1;
   }

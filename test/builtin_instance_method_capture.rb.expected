@@ -25,3 +25,19 @@ true
 "OK"
 3
 42
+TypeError-mixed
+2
+TypeError-object
+[1, 2]
+[1, 2]
+1
+2
+3
+[4]
+[1, 2, 40]
+#<Enumerator: [5]:each>
+"a\nb"
+[1, 2, 40, "a\n", "b"]
+true
+Bare
+"AB"

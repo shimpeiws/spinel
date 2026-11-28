@@ -13709,6 +13709,8 @@ static void ver_pin(Compiler *c, int node, int scope, int vis) {
   for (; i > 0 && c->ver_pins[i - 1].node > node; i--) c->ver_pins[i] = c->ver_pins[i - 1];
   c->ver_pins[i] = (struct VerPin){ node, scope, vis };
 }
+/* See call_plan.h. */
+void cplan_ver_pin(Compiler *c, int node, int scope) { ver_pin(c, node, scope, 0); }
 /* statement g put in statement list `list` at its statement `at` (after it
    when after) */
 static void ver_list_put(NodeTable *nt, int list, int at, int after, int g) {

@@ -1298,14 +1298,21 @@ static void sp_mark_sym_names(void)
 /* The cold extension runtime reads this unit's canonical Symbol name. */
 sp_String *sp_cext_sym_name_handle(sp_sym id) { return sp_sym_name_handle(id); }
 #endif
+/* A frozen copy of s, frozen on its own handle as .freeze and Symbol#to_s
+   freeze theirs, so the collector frees it once nothing reaches it. The 0xf1
+   marker sp_str_freeze_val gives a bare heap String is immortal: the copy is
+   pinned and every clone of a frozen String stayed for the rest of the run. */
+static inline const char *sp_str_frozen_copy(const char *s) {
+  if (!s) return NULL;
+  SP_GC_ROOT_STR(s);
+  return sp_String_cstr(sp_String_freeze(sp_String_new_unfrozen(s)));
+}
 /* String#clone: a copy that preserves the frozen state, unlike #dup which always
-   returns an unfrozen copy (CRuby semantics). Carries the 0xf1 heap-frozen marker
-   across to the fresh buffer. */
+   returns an unfrozen copy (CRuby semantics). */
 static inline const char *sp_str_clone_val(const char *s) {
   if (!s) return NULL;
-  const char *r = sp_str_dup(s);  /* byte_len-aware: clone carries embedded NULs */
-  if (r && sp_str_is_frozen_val(s)) { ((unsigned char *)r)[-1] = 0xf1; sp_slab_pin(r); }
-  return r;
+  if (sp_str_is_frozen_val(s)) return sp_str_frozen_copy(s);
+  return sp_str_dup(s);  /* byte_len-aware: clone carries embedded NULs */
 }
 /* s[from, n] = val (char-based splice): prefix + val + suffix. A negative
    `from` counts from the end; out-of-range raises (RangeError for the range
@@ -9746,6 +9753,33 @@ static sp_RbVal sp_poly_inject_sym(sp_RbVal v, sp_sym op) {
   sp_RbVal acc = sp_PolyArray_get(a, 0);
   SP_GC_ROOT_RBVAL(acc);
   for (sp_int i = 1; i < a->len; i++) {
+    sp_RbVal e = sp_PolyArray_get(a, i);
+    if (!fn) sp_raise_nomethod(sp_nomethod_msg(nm, acc));
+    acc = fn(acc, e);
+  }
+  return acc;
+}
+/* inject/reduce(init, :op) over a poly iterable: the fold of sp_poly_inject_sym
+   from init over every element (CRuby's two-argument form). */
+static sp_RbVal sp_poly_inject_init_sym(sp_RbVal v, sp_RbVal init, sp_sym op) {
+  sp_PolyArray *a = sp_poly_arr_recv(v, "inject");
+  SP_GC_ROOT_RBVAL(init);
+  if (!a) return init;
+  const char *nm = sp_sym_name_fn ? sp_sym_name_fn(op) : "";
+  sp_RbVal (*fn)(sp_RbVal, sp_RbVal) = NULL;
+  if (!strcmp(nm, "+")) fn = sp_poly_add;
+  else if (!strcmp(nm, "-")) fn = sp_poly_sub;
+  else if (!strcmp(nm, "*")) fn = sp_poly_mul;
+  else if (!strcmp(nm, "/")) fn = sp_poly_div;
+  else if (!strcmp(nm, "%")) fn = sp_poly_mod;
+  else if (!strcmp(nm, "**")) fn = sp_poly_pow;
+  else if (!strcmp(nm, "&")) fn = sp_poly_band;
+  else if (!strcmp(nm, "|")) fn = sp_poly_bor;
+  else if (!strcmp(nm, "^")) fn = sp_poly_bxor;
+  else if (!strcmp(nm, "<<")) fn = sp_poly_shl;
+  else if (!strcmp(nm, ">>")) fn = sp_poly_shr;
+  sp_RbVal acc = init;
+  for (sp_int i = 0; i < a->len; i++) {
     sp_RbVal e = sp_PolyArray_get(a, i);
     if (!fn) sp_raise_nomethod(sp_nomethod_msg(nm, acc));
     acc = fn(acc, e);

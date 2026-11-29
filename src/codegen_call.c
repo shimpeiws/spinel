@@ -37569,8 +37569,11 @@ static void emit_call_body_ordinary(Compiler *c, int id, Buf *b) {
     const NodeTable *ntR = c->nt;
     int recvR = nt_ref(ntR, id, "receiver");
     const char *nmR = nt_str(ntR, id, "name");
+    int blkR = nt_ref(ntR, id, "block");
+    int bam_fwd = blkR >= 0 && nt_int(ntR, blkR, "fwd_non_nil", 0);
+    int reopen_ok = recvR >= 0 && nmR && reopen_override_block_ok(c, id);
     /* an alias that captured the builtin (builtin_only) is the builtin's */
-    if (recvR >= 0 && nmR && reopen_override_block_ok(c, id) && !cplan_builtin_call(c, id)) {
+    if (recvR >= 0 && nmR && (reopen_ok || bam_fwd) && !cplan_builtin_call(c, id)) {
       TyKind rtR = comp_ntype(c, recvR);
       const char *ocR = rtR == TY_STRING || rtR == TY_STRBUF ? "String"
                       : rtR == TY_INT ? "Integer"
@@ -37583,11 +37586,16 @@ static void emit_call_body_ordinary(Compiler *c, int id, Buf *b) {
       if (ocR) {
         int ciR = rtR == TY_IO ? io_reopen_class(c, id, nmR) : comp_core_class(c, builtin_core_class_slot(ocR));
         int miR = ciR >= 0 ? call_target(c, id, ciR, nmR, 0, NULL) : -1;
-        if (miR >= 0 && emit_reopen_call_first(c, id, recvR, rtR, nmR, miR, b)) return;
-        if (miR >= 0) { emit_reopen_primitive_call_o(c, id, ciR, miR, recvR, nmR, b); return; }
+        /* the Method wrapper's block lane must reach the same non-yielding
+           reopen or prepend as its blockless lane */
+        if (miR >= 0 && (reopen_ok || !c->scopes[miR].yields)) {
+          if (emit_reopen_call_first(c, id, recvR, rtR, nmR, miR, b)) return;
+          emit_reopen_primitive_call_o(c, id, ciR, miR, recvR, nmR, b);
+          return;
+        }
       }
       /* Array and Hash the same (emit_array_hash_reopen_call) */
-      if (emit_array_hash_reopen_call(c, id, recvR, rtR, nmR, b)) return;
+      if (reopen_ok && emit_array_hash_reopen_call(c, id, recvR, rtR, nmR, b)) return;
     }
   }
 

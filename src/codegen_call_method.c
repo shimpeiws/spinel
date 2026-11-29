@@ -912,7 +912,7 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
      as it declined every non-object before. */
   Repr rr = repr_of(c, argv[0]);
   const char *self_kind = "SP_BM_SELF_NONE";
-  char self_kind_expr[224];
+  char self_kind_expr[320];
   int self_is_str = 0, self_rooted = 0, poly_self = 0;
   /* (the box a #receiver read back out of a container boxes the self by) */
   TyKind self_box_ty = TY_UNKNOWN;
@@ -988,8 +988,8 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
        Integer bound into an Object reopening keeps SP_BM_SELF_INT, a
        class value its class record (self_cls below carries its id) */
     snprintf(self_kind_expr, sizeof self_kind_expr,
-      "(_t%d.tag == SP_TAG_INT ? SP_BM_SELF_INT : _t%d.tag == SP_TAG_BOOL ? SP_BM_SELF_BOOL : _t%d.tag == SP_TAG_SYM ? SP_BM_SELF_SYM : _t%d.tag == SP_TAG_CLASS ? SP_BM_SELF_CLASS : SP_BM_SELF_OBJ)",
-      tchk, tchk, tchk, tchk);
+      "(_t%d.tag == SP_TAG_INT ? SP_BM_SELF_INT : _t%d.tag == SP_TAG_BOOL ? SP_BM_SELF_BOOL : _t%d.tag == SP_TAG_SYM ? SP_BM_SELF_SYM : _t%d.tag == SP_TAG_CLASS ? SP_BM_SELF_CLASS : _t%d.tag == SP_TAG_FLT ? SP_BM_SELF_RBVAL : SP_BM_SELF_OBJ)",
+      tchk, tchk, tchk, tchk, tchk);
     self_kind = self_kind_expr;
   }
   if (bam_poly) {
@@ -1002,16 +1002,26 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
                 " sp_PolyArray_push((sp_PolyArray *)_t%d, _t%d); ", bt, bt, bt, tbr);
   }
   else {
+    int tcell = -1;
+    if (poly_self && tchk >= 0) {
+      /* a boxed Float keeps its whole box in an sp_RbVal cell: no word in
+         the self slot carries a double. The constructor's own alloc may
+         collect, so the cell rides a rooted temp across it. */
+      tcell = ++g_tmp;
+      buf_printf(b, "void *_t%d = _t%d.tag == SP_TAG_FLT ? sp_bm_rbval_cell(_t%d) : (void *)NULL; SP_GC_ROOT(_t%d); ",
+                 tcell, tchk, tchk, tcell);
+    }
     buf_printf(b, "void *_t%d = (void *)(", bt);
     if (tchk >= 0) {
       char _rn[24]; snprintf(_rn, sizeof _rn, "_t%d", tchk);
       if (poly_self)
-        /* the payload word the self's tag-kind reads: the object pointer
-           (a class's name for a class value), the bool, or the int/sym
-           value; a boxed Float or nil keeps NULL, as a nil self reads as
-           nil and a Float has no slot form */
-        buf_printf(b, "(_t%d.tag == SP_TAG_BOOL ? (void *)(sp_int)_t%d.v.b : _t%d.tag == SP_TAG_INT || _t%d.tag == SP_TAG_SYM ? (void *)_t%d.v.i : _t%d.tag == SP_TAG_FLT || _t%d.tag == SP_TAG_NIL ? (void *)NULL : (void *)_t%d.v.p)",
-                   tchk, tchk, tchk, tchk, tchk, tchk, tchk, tchk, tchk);
+        /* the payload word the self's tag-kind reads: the object pointer,
+           the bool, or the int/sym value; a Float its RbVal cell; a class
+           the SP_BM_SELF_CLASS convention (a name where only the name
+           identifies it, NULL under the class id self_cls carries); a
+           nil NULL, as a nil self reads as nil */
+        buf_printf(b, "(_t%d.tag == SP_TAG_BOOL ? (void *)(sp_int)_t%d.v.b : _t%d.tag == SP_TAG_INT || _t%d.tag == SP_TAG_SYM ? (void *)_t%d.v.i : _t%d.tag == SP_TAG_FLT ? _t%d : _t%d.tag == SP_TAG_CLASS ? (_t%d.cls_id == SP_CLASS_BY_NAME ? (void *)_t%d.v.s : (void *)NULL) : _t%d.tag == SP_TAG_NIL ? (void *)NULL : (void *)_t%d.v.p)",
+                   tchk, tchk, tchk, tchk, tchk, tchk, tcell, tchk, tchk, tchk, tchk, tchk, tchk);
       else
         emit_unbox_text(c, ot_self, _rn, b);
     }

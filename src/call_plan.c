@@ -13712,6 +13712,19 @@ static void ver_pin(Compiler *c, int node, int scope, int vis) {
 }
 /* See call_plan.h. */
 void cplan_ver_pin(Compiler *c, int node, int scope) { ver_pin(c, node, scope, 0); }
+/* Drop node's pin: a desugar that rewrote the call into another call shape
+   (splat_dispatch_on_length's `itself` of the length dispatch) keeps the
+   pin on the placeholder otherwise, where the lookup the emit asks of its
+   new name resolves the pin's scope instead of the dispatch's value */
+void cplan_ver_unpin(Compiler *c, int node) {
+  int lo = 0, hi = c->nver_pins - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2, at = c->ver_pins[mid].node;
+    if (at == node) { memmove(&c->ver_pins[mid], &c->ver_pins[mid + 1], (size_t)(c->nver_pins - mid - 1) * sizeof *c->ver_pins); c->nver_pins--; return; }
+    if (at < node) lo = mid + 1;
+    else hi = mid - 1;
+  }
+}
 /* statement g put in statement list `list` at its statement `at` (after it
    when after) */
 static void ver_list_put(NodeTable *nt, int list, int at, int after, int g) {

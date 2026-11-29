@@ -4938,6 +4938,10 @@ static int bp_method(Compiler *c, int mi, int *cut) {
 /* (analyze.h) */
 int an_fwd_block_may_be_nil(Compiler *c, int id) {
   int blk = nt_ref(c->nt, id, "block");
+  /* a `&` its maker proved non-nil (a bam wrapper's `&__bam_b` under the
+     `if (__bam_b)` arm, fwd_non_nil) never answers without one */
+  if (blk >= 0 && nt_kind(c->nt, blk) == NK_BlockArgumentNode && nt_int(c->nt, blk, "fwd_non_nil", 0))
+    return 0;
   return blk >= 0 && nt_kind(c->nt, blk) == NK_BlockArgumentNode && (bp_site(c, id, blk, 0, -1, NULL) & BP_WITHOUT);
 }
 

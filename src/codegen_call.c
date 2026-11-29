@@ -32675,7 +32675,12 @@ static void emit_call_inner(Compiler *c, int id, Buf *b) {
         if (bx) buf_puts(b, ")");
         return;
       }
-      int va = view_push_arm(id, g_prbd_skip, 1);
+      /* (keep the enclosing pd_skip rather than pinning this node: a call
+         the builtin surface cannot serve on a boxed receiver -- a Method
+         wrapper's `__bam_r[0].include?` -- still takes the per-class
+         dispatch's builtin arms; the skip's re-entry guard is for an arm
+         re-entering its own node) */
+      int va = view_push_arm(g_pd_skip, g_prbd_skip, 1);
       /* --int-overflow=promote boxed the prepended method's own Integer
          answer, so the call is poly while the builtin's stays scalar: the
          builtin's answer is emitted as its own type, then boxed */

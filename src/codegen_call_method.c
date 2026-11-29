@@ -889,9 +889,21 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
      test (bind_runtime_check_owner). */
   const char *own = bind_runtime_check_owner(c, t2, argv[0], ot);
   int unproven = own != NULL;
+  /* The self a bound Method keeps, by the target's own ABI: a synthesized
+     wrapper's leading parameter is its receiver slot, while a class-owned
+     method's self follows the reopening's own convention -- a String's
+     sp_String * handle, the RbVal a boxed-self reopening takes, the
+     class's own value kind. A normal method's leading parameter is an
+     argument, not self, and a zero-parameter method has no such slot at
+     all, so pnames[0] cannot stand in for either of them. */
   TyKind ot_self = TY_UNKNOWN;
-  if (unproven)
-    ot_self = repr_of_slot(c, scope_local(&c->scopes[t2], c->scopes[t2].pnames[0])).as_ty;
+  if (unproven) {
+    if (method_call_param_shift(c, x->id, t2))
+      ot_self = repr_of_slot(c, scope_local(&c->scopes[t2], c->scopes[t2].pnames[0])).as_ty;
+    else if (repr_self_handle(c, t2)) ot_self = TY_STRBUF;
+    else if (c->scopes[t2].class_id >= 0)
+      ot_self = infer_builtin_self(c, c->scopes[t2].class_id);
+  }
   /* the self a bound Method keeps, as the `.method` capture's table picks
      it: a rooted pointer (an object, a builtin's box), a String handle,
      or the scalar itself (an Integer, a Symbol, a true or false). A self
@@ -900,7 +912,8 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
      as it declined every non-object before. */
   Repr rr = repr_of(c, argv[0]);
   const char *self_kind = "SP_BM_SELF_NONE";
-  int self_is_str = 0, self_rooted = 0;
+  char self_kind_expr[224];
+  int self_is_str = 0, self_rooted = 0, poly_self = 0;
   /* (the box a #receiver read back out of a container boxes the self by) */
   TyKind self_box_ty = TY_UNKNOWN;
   /* A boxed receiver's wrapper reads its self back out of a one-element
@@ -913,12 +926,19 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
   int strbuf_self = !bam_poly && method_call_param_shift(c, x->id, t2) &&
     repr_of_slot(c, scope_local(&c->scopes[t2], c->scopes[t2].pnames[0])).kind == RK_STRBUF;
   if (unproven && !bam_poly) {
-    /* the boxed obj answers the instance test, and the self the wrapper's
-       first parameter takes is the same value unboxed to its kind: the
-       slot's kind is the parameter's, a scalar's the scalar */
-    if (ot_self == TY_INT) self_kind = "SP_BM_SELF_INT";
-    else if (ot_self == TY_BOOL) self_kind = "SP_BM_SELF_BOOL";
+    /* the boxed obj answers the instance test; the self it keeps is the
+       same value in the ABI's own form -- a scalar kind's payload, an
+       object pointer, a String handle. A boxed-self reopening's RbVal
+       self has no one kind: the receiver box's tag picks it at run time
+       (poly_self). A Float self has no void * slot form, as a typed bind
+       declines it too. */
+    if (ot_self == TY_INT)         self_kind = "SP_BM_SELF_INT";
+    else if (ot_self == TY_BOOL)   self_kind = "SP_BM_SELF_BOOL";
     else if (ot_self == TY_SYMBOL) self_kind = "SP_BM_SELF_SYM";
+    else if (ot_self == TY_FLOAT || ot_self == TY_UNKNOWN ||
+             ty_is_struct_valued(ot_self) ||
+             (ty_is_object(ot_self) && comp_ty_value_obj(c, ot_self))) return 0;
+    else if (ot_self == TY_POLY) { self_kind = "SP_BM_SELF_OBJ"; poly_self = 1; }
     else { self_kind = "SP_BM_SELF_OBJ"; self_rooted = 1; self_box_ty = strbuf_self ? TY_STRBUF : TY_UNKNOWN; }
   }
   else if (bam_poly) { self_kind = "SP_BM_SELF_OBJ"; self_rooted = 1; }
@@ -963,6 +983,15 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
     }
     buf_printf(b, ")) sp_raise_cls(\"TypeError\", \"bind argument must be an instance of %s\"); ", own);
   }
+  if (poly_self) {
+    /* the tag the receiver box carries picks the kept self's kind: an
+       Integer bound into an Object reopening keeps SP_BM_SELF_INT, a
+       class value its class record (self_cls below carries its id) */
+    snprintf(self_kind_expr, sizeof self_kind_expr,
+      "(_t%d.tag == SP_TAG_INT ? SP_BM_SELF_INT : _t%d.tag == SP_TAG_BOOL ? SP_BM_SELF_BOOL : _t%d.tag == SP_TAG_SYM ? SP_BM_SELF_SYM : _t%d.tag == SP_TAG_CLASS ? SP_BM_SELF_CLASS : SP_BM_SELF_OBJ)",
+      tchk, tchk, tchk, tchk);
+    self_kind = self_kind_expr;
+  }
   if (bam_poly) {
     /* the receiver rides the self slot inside a one-element PolyArray,
        which the synthesized wrapper reads back as __bam_r[0] */
@@ -976,7 +1005,15 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
     buf_printf(b, "void *_t%d = (void *)(", bt);
     if (tchk >= 0) {
       char _rn[24]; snprintf(_rn, sizeof _rn, "_t%d", tchk);
-      emit_unbox_text(c, ot_self, _rn, b);
+      if (poly_self)
+        /* the payload word the self's tag-kind reads: the object pointer
+           (a class's name for a class value), the bool, or the int/sym
+           value; a boxed Float or nil keeps NULL, as a nil self reads as
+           nil and a Float has no slot form */
+        buf_printf(b, "(_t%d.tag == SP_TAG_BOOL ? (void *)(sp_int)_t%d.v.b : _t%d.tag == SP_TAG_INT || _t%d.tag == SP_TAG_SYM ? (void *)_t%d.v.i : _t%d.tag == SP_TAG_FLT || _t%d.tag == SP_TAG_NIL ? (void *)NULL : (void *)_t%d.v.p)",
+                   tchk, tchk, tchk, tchk, tchk, tchk, tchk, tchk, tchk);
+      else
+        emit_unbox_text(c, ot_self, _rn, b);
     }
     else if (strbuf_self) emit_strbuf_handle_of(c, argv[0], b);
     else emit_expr(c, argv[0], b);
@@ -994,7 +1031,11 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
   /* a held Method's receiver rides in the holder a new one of every bind:
      the Method says so, and == / hash read the receiver inside it */
   int held = bam_poly;
-  int set_cls = self_rooted && self_box_ty != TY_UNKNOWN;
+  /* the receiver's own box carries its class: stamp it so #receiver and a
+     class-valued self box back under the class it was bound to (a
+     subclass's own id, a builtin's tag), not a guessed one */
+  int set_cls = (self_rooted && self_box_ty != TY_UNKNOWN) ||
+                (tchk >= 0 && !bam_poly);
   if (set_cls) buf_puts(b, "sp_bm_set_self_cls(");
   if (ident) buf_puts(b, "sp_bm_set_group(");
   if (held) buf_puts(b, "sp_bm_set_held(");
@@ -1023,15 +1064,18 @@ static int emit_method_bind_target(Compiler *c, const BopCtx *x, Buf *b, int t2)
   if (held) buf_puts(b, ")");
   if (ident) buf_printf(b, ", NULL, (sp_int)%uu)", builtin_name_group_hash(strchr(ident, '#') + 1));
   if (set_cls) {
-    /* (the temporary is a void *: a string-object handle is named as one,
-       so the box is the handle's own and nothing allocates before the
-       Method is rooted -- emit_bm_self_keep_close's shape) */
-    char st[48];
-    if (self_box_ty == TY_STRBUF) snprintf(st, sizeof st, "((sp_String *)_t%d)", bt);
-    else snprintf(st, sizeof st, "_t%d", bt);
-    buf_puts(b, ", (");
-    emit_boxed_text(c, self_box_ty, st, b);
-    buf_puts(b, ").cls_id)");
+    if (tchk >= 0 && !bam_poly) buf_printf(b, ", _t%d.cls_id)", tchk);
+    else {
+      /* (the temporary is a void *: a string-object handle is named as one,
+         so the box is the handle's own and nothing allocates before the
+         Method is rooted -- emit_bm_self_keep_close's shape) */
+      char st[48];
+      if (self_box_ty == TY_STRBUF) snprintf(st, sizeof st, "((sp_String *)_t%d)", bt);
+      else snprintf(st, sizeof st, "_t%d", bt);
+      buf_puts(b, ", (");
+      emit_boxed_text(c, self_box_ty, st, b);
+      buf_puts(b, ").cls_id)");
+    }
   }
   buf_puts(b, "; })");
   return 1;

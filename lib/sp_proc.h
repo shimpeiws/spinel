@@ -320,7 +320,7 @@ static inline sp_Class sp_bm_self_class(const sp_BoundMethod *m) { sp_Class k = 
    (a reopening of Object): by what the self slot holds. */
 static inline sp_RbVal sp_bm_self_boxed(const sp_BoundMethod *m) {
   switch (m->self_kind) {
-    case SP_BM_SELF_OBJ:  return sp_box_nullable_obj_dyn(m->self, 0);
+    case SP_BM_SELF_OBJ:  return !m->self ? sp_box_nil() : m->self_cls ? sp_box_obj(m->self, (int)m->self_cls) : sp_box_nullable_obj_dyn(m->self, 0);
     case SP_BM_SELF_STR:  return sp_box_str_new((const char *)m->self);
     case SP_BM_SELF_BOOL: return sp_box_bool((sp_bool)(uintptr_t)m->self);
     case SP_BM_SELF_SYM:  return sp_box_sym((sp_sym)(uintptr_t)m->self);

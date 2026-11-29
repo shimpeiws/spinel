@@ -12490,6 +12490,17 @@ static int desugar_builtin_method_obj(Compiler *c) {
       else if (cmp_only) { sym_arity = builtin_comparable_arity(sym); have_arity = 1; }
       else if (num_only && builtin_numeric_arity(sym, &sym_arity)) have_arity = 1;
       else if (bcls && builtin_enumerable_owns(bcls, sym) && builtin_enumerable_arity(sym, &sym_arity)) have_arity = 1;
+      if (!have_arity) {
+        /* a name the per-class facts leave out keeps the builtin's own
+           accepted count (is_a? on an IO-family receiver has no File row):
+           without it a wrapper of no call sites forwarded zero arguments
+           and the body's `m()` could not compile */
+        int mn = -1, mx = -1;
+        if (builtin_recv_arity_span(sym, &mn, &mx) && mn >= 0) {
+          sym_arity = mx >= 0 && mn == mx ? mn : -1;
+          have_arity = 1;
+        }
+      }
     }
     char wname[48];
     snprintf(wname, sizeof wname, "__bam_%s", comp_node_tag(c, id));
@@ -45792,6 +45803,16 @@ static int splat_dispatch_on_length(Compiler *c, int id, const int *argv, int ar
       (sp_streq(cnm, "[]") || sp_streq(cnm, "slice") || (sp_streq(cnm, "fetch") && sp_at == 1) || none)) {
     int bx = nt_ref(nt, blk, "expression");
     if (bx >= 0 && nt_kind(nt, bx) == NK_LocalVariableReadNode) fwd_blk = 1;
+  }
+  /* ...and a bound Method wrapper's own `&__bam_b`, proved non-nil by the
+     `if (__bam_b)` arm it rides in on: `m.call(*a, &b)` hands the block to
+     m at every count, so each arm takes it -- the kept-splat call splats
+     the rest array where a typed operand slot reads a value instead */
+  if (blk >= 0 && !subst && nt_kind(nt, blk) == NK_BlockArgumentNode && !fwd_blk) {
+    int bx = nt_ref(nt, blk, "expression");
+    const char *bn = bx >= 0 ? nt_str(nt, bx, "name") : NULL;
+    if (bx >= 0 && nt_kind(nt, bx) == NK_LocalVariableReadNode &&
+        bn && sp_streq(bn, "__bam_b")) fwd_blk = 1;
   }
   if (blk >= 0 && !subst && !vob && !is_binary_operator(cnm) && !odyn && !fwd_blk && ctor < 0) return 0;
   if (blk >= 0 && subst) lo = 1;

@@ -5881,6 +5881,30 @@ static int emit_array_call_arms(Compiler *c, int id, Buf *b) {
       buf_printf(b, "); \"spinel: Array#%s is not supported\"; })), (void *)0))", name);
       return 1;
     }
+    /* An op outside the set the pass admits, on an array the values route
+       typed (#4846: a one-class hash's `values` is an object array whatever
+       is done with it, so `h.values.find { }`, `.count { }`, `.last(n)` and
+       `.any?` reached here): the elements boxed as a poly array take the
+       poly-array arms, as an Enumerator's do below. The inference typed the
+       call the same way (infer_enum_chain_call). */
+    if (g_n_argov < MAX_ARG_OVERRIDE) {
+      int ta = ++g_tmp, tb = ++g_tmp;
+      Buf rb = expr_buf(c, recv);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "sp_RbVal _t%d = sp_box_ptr_array_k((void *)(%s), %s); SP_GC_ROOT_RBVAL(_t%d);\n",
+                 tb, rb.p ? rb.p : "NULL", ptr_array_stamp(c, rt), tb);
+      free(rb.p);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "if (_t%d.tag == SP_TAG_NIL) sp_nil_recv(\"%s\");\n", tb, name);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "sp_PolyArray *_t%d = sp_PtrArray_to_poly((sp_PtrArray *)_t%d.v.p); SP_GC_ROOT(_t%d);\n", ta, tb, ta);
+      view_bind_temp(recv, ta);
+      int v = view_push(c, recv, TY_POLY_ARRAY);
+      emit_expr(c, id, b);
+      view_pop(c, v);
+      view_unbind(g_n_argov - 1);
+      return 1;
+    }
     return 0;  /* unsupported obj-array op: pass should have prevented this. */
   }
   { int r; if (emit_str_mutator_call(c, id, b, nt, name, recv, argc, argv, rt, &r)) return r; }
@@ -18854,12 +18878,16 @@ static int emit_poly_numeric_call(Compiler *c, int id, Buf *b, const NodeTable *
       repr_of(c, id).kind != RK_BOXED) {
     int tr = ++g_tmp, tb = ++g_tmp;
     char bv[48];
+    /* (in its oint form where the consumer takes one: rexml's
+       `ref[0] == "x" ? ref[1..].to_i(16) : ref.to_i` on a boxed ref) */
+    oint_lift_open(c, id, TY_INT, b);
     buf_printf(b, "({ sp_RbVal _t%d = ", tr); emit_expr(c, recv, b);
     if (base_arg_may_gc(c, argv[0])) buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d)", tr);
     emit_base_arg(c, argv[0], tb, bv, sizeof bv, b);
     buf_printf(b, "; sp_rbval_is_string(_t%d) ? sp_str_to_i_base(sp_rbval_string_bytes(_t%d), %s)"
                   " : (sp_raise_cls(\"ArgumentError\", \"wrong number of arguments (given 1, expected 0)\"), (sp_int)0); })",
                tr, tr, bv);
+    oint_lift_close(c, id, b);
     { *out = 1; return 1; }
   }
 

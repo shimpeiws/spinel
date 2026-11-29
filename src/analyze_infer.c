@@ -4699,8 +4699,12 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
       }
       if (sp_feature_required("socket") && sp_streq(name, "accept_nonblock"))
         { *out = an_poly_concrete(c, id, name, an_nonblock_no_exception(c, id) ? TY_POLY : TY_IO); return 1; }
+      /* (a program class with a to_io of its own among the receiver's
+         kinds -- a package's StringIO reopened with one -- answers itself:
+         the join is boxed, where the IO's type alone made the arm assign a
+         StringIO to an IO slot) */
       if (sp_streq(name, "to_io") && argc == 0)
-        { *out = an_poly_concrete(c, id, name, TY_IO); return 1; }
+        { *out = an_poly_concrete(c, id, name, an_user_defines_or_reads(c, name) ? TY_POLY : TY_IO); return 1; }
       /* reopen on a stream that may be another object ($stdout once a
          StringIO was put there), answering the stream, as the TY_IO arm does */
       if (sp_streq(name, "reopen") && argc == 1 && nt_kind(nt, argv[0]) != NK_SplatNode)
@@ -8170,6 +8174,11 @@ static int infer_enum_chain_call(Compiler *c, int id, const NodeTable *nt, const
            array itself (a comparator's sort and sort! are answered above) */
         if ((sp_streq(name, "sort_by") || sp_streq(name, "sort_by!")) && argc == 0) { *out = rt; return 1; }
       } }
+    /* An op outside that set, on an array the values route typed (#4846: a
+       one-class hash's `values` is an object array whatever is done with
+       it): typed as the same call on a poly array of the boxed elements,
+       which is the route the emitter takes (emit_array_call_arms). */
+    { TyKind r; if (infer_array_call(c, id, TY_POLY_ARRAY, &r)) { *out = r; return 1; } }
   }
   return 0;
 }

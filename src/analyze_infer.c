@@ -4706,9 +4706,11 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
       if (sp_streq(name, "to_io") && argc == 0)
         { *out = an_poly_concrete(c, id, name, an_user_defines_or_reads(c, name) ? TY_POLY : TY_IO); return 1; }
       /* reopen on a stream that may be another object ($stdout once a
-         StringIO was put there), answering the stream, as the TY_IO arm does */
+         StringIO was put there), answering the stream, as the TY_IO arm does
+         -- boxed when a program class defines its own (StringIO#reopen, in
+         the package's Ruby), as for to_io above: each arm answers its class */
       if (sp_streq(name, "reopen") && argc == 1 && nt_kind(nt, argv[0]) != NK_SplatNode)
-        { *out = an_poly_concrete(c, id, name, TY_IO); return 1; }
+        { *out = an_poly_concrete(c, id, name, an_user_defines_or_reads(c, name) ? TY_POLY : TY_IO); return 1; }
       /* and its reverse-lookup flag, as the TY_IO arm types it */
       if (sp_streq(name, "do_not_reverse_lookup") && argc == 0 && sp_feature_required("socket"))
         { *out = an_poly_concrete(c, id, name, TY_BOOL); return 1; }
@@ -5204,9 +5206,14 @@ static int infer_builtin_cmethod_call(Compiler *c, int id, const NodeTable *nt, 
           sp_streq(name, "uid") || sp_streq(name, "gid") ||
           sp_streq(name, "euid") || sp_streq(name, "egid") ||
           sp_streq(name, "getsid") || sp_streq(name, "getpgrp") ||
+          (sp_streq(name, "getpgid") && argc == 1) || (sp_streq(name, "setpgid") && argc == 2) ||
+          (sp_streq(name, "setsid") && argc == 0) ||
           sp_streq(name, "daemon") ||
           (sp_streq(name, "getpriority") && argc == 2)) { *out = TY_INT; return 1; }
       if (sp_streq(name, "groups") && argc == 0) { *out = TY_INT_ARRAY; return 1; }
+      /* setproctitle answers its argument; argv0 the program's first argument as it started */
+      if (sp_streq(name, "setproctitle") && argc == 1) { *out = TY_POLY; return 1; }
+      if (sp_streq(name, "argv0") && argc == 0) { *out = TY_STRING; return 1; }
       /* an RLIM_INFINITY above the Integer range is a Bignum */
       if (sp_streq(name, "getrlimit") && argc == 1) { *out = TY_POLY_ARRAY; return 1; }
       if (sp_streq(name, "setrlimit") && (argc == 2 || argc == 3)) { *out = TY_NIL; return 1; }
@@ -8056,6 +8063,27 @@ static int infer_indexed_each_terminal(Compiler *c, int id, const NodeTable *nt,
 }
 
 /* An enumerator chain (each_slice, with_index, the each family's value form) and an object array's iterators (infer_call_inner's rules, in their order) */
+/* An argument that runs no code of the program: a literal or a plain read.
+   The object-array fallback copies the receiver before the call runs its
+   arguments, so an argument that could change the receiver (`a.last((a.clear;
+   1))`) keeps the refusal. Stated alike in analyze_infer.c and
+   codegen_call_recv.c (oa_args_plain). */
+static int oa_args_plain(const NodeTable *nt, int id) {
+  int a = nt_ref(nt, id, "arguments"), n = 0;
+  const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &n) : NULL;
+  for (int i = 0; i < n; i++) {
+    switch (nt_kind(nt, av[i])) {
+      case NK_IntegerNode: case NK_FloatNode: case NK_SymbolNode: case NK_NilNode: case NK_TrueNode: case NK_FalseNode:
+      case NK_LocalVariableReadNode: case NK_InstanceVariableReadNode: case NK_ConstantReadNode:
+        break;
+      case NK_StringNode:
+        break;
+      default: return 0;
+    }
+  }
+  return 1;
+}
+
 static int infer_enum_chain_call(Compiler *c, int id, const NodeTable *nt, const char *name, int recv, int args, int argc, const int *argv, TyKind rt, TyKind *out) {
   /* each_slice(n).map/collect { |...| } chain: return array of block result type.
      The blockless each_slice receiver types as TY_ENUMERATOR (a first-class
@@ -8176,9 +8204,15 @@ static int infer_enum_chain_call(Compiler *c, int id, const NodeTable *nt, const
       } }
     /* An op outside that set, on an array the values route typed (#4846: a
        one-class hash's `values` is an object array whatever is done with
-       it): typed as the same call on a poly array of the boxed elements,
-       which is the route the emitter takes (emit_array_call_arms). */
-    { TyKind r; if (infer_array_call(c, id, TY_POLY_ARRAY, &r)) { *out = r; return 1; } }
+       it): typed as the same call on the array boxed by reference where
+       the call takes a block, and on a poly array of its elements
+       otherwise, which is the route the emitter takes (emit_array_call_arms).
+       A mutator keeps the refusal, as the emitter does. */
+    if (!bop_name_mutates(name, BOP_MUT_CONTAINER)) {
+      TyKind r;
+      if (nt_ref(nt, id, "block") >= 0) { if (infer_poly_call(c, id, TY_POLY, &r)) { *out = r; return 1; } }
+      else if (oa_args_plain(nt, id) && infer_array_call(c, id, TY_POLY_ARRAY, &r)) { *out = r; return 1; }
+    }
   }
   return 0;
 }

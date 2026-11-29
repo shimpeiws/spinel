@@ -172,7 +172,10 @@ LIBFFI_CPPFLAGS := -I$(LIBFFI_PREFIX)/include
 LIBFFI_LIBDIR := $(LIBFFI_PREFIX)/lib
 endif
 endif
-FFI_AVAILABLE := $(shell d=$$(mktemp -d) && printf 'int main(void){return 0;}\n' > $$d/p.c 2>/dev/null && $(CC) $$d/p.c $(if $(LIBFFI_LIBDIR),-L$(LIBFFI_LIBDIR)) -lffi -o $$d/p >/dev/null 2>&1 && $(CC) $(LIBFFI_CPPFLAGS) -fsyntax-only -Ilib -Ipackages/ffi packages/ffi/sp_ffi.c >/dev/null 2>&1 && echo yes; rm -rf $$d)
+# The probe's scratch is under build/, not mktemp's: a sandboxed build whose
+# temporary directory is not writable answered "no" here, and left sp_ffi.o
+# unbuilt with no word of it (#12868).
+FFI_AVAILABLE := $(shell d=build/.ffi-probe && mkdir -p $$d && printf 'int main(void){return 0;}\n' > $$d/p.c 2>/dev/null && $(CC) $$d/p.c $(if $(LIBFFI_LIBDIR),-L$(LIBFFI_LIBDIR)) -lffi -o $$d/p >/dev/null 2>&1 && $(CC) $(LIBFFI_CPPFLAGS) -fsyntax-only -Ilib -Ipackages/ffi packages/ffi/sp_ffi.c >/dev/null 2>&1 && echo yes; rm -f build/.ffi-probe/p build/.ffi-probe/p.c)
 # A libffi outside the default search path: the -lffi that ffi.rb's ffi_lib
 # puts on a program's link line, and the loader at run time, need the
 # directory too -- exported for the same reasons as OPENSSL_PREFIX's above.
@@ -1571,7 +1574,10 @@ pkg-ondemand-test: $(PKG_ONDEMAND_TARGETS)
 # `({ ...; v; })` emitted for `Fiber[:k] = v` in statement position -- fails
 # CI under clang while gcc is silent. The value is intentionally discarded;
 # behaviour is still gated by the output diff. Keep this list minimal.
-TEST_WARN_SUPPRESS := -Wno-unused-value
+TEST_WARN_SUPPRESS = -Wno-unused-value $(if $(filter clang,$(CC_KIND)),-fbracket-depth=4096)
+# (recursively expanded: CC_KIND is defined below. clang stops at 256 nested
+# brackets, which the one-face String macros of a long chain exceed; spinel's
+# own driver passes the same flag to clang, src/main.c)
 
 # The main suite compiles every generated TU with -Werror, so a pointer-type
 # mismatch in emitted C fails a test. The --rbs fixtures did not: they build

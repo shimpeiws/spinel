@@ -492,7 +492,7 @@ Limited today, but additively fixable; listed roughly easiest-first.
 | A method defined again by a later `def` (`class B; def get = 1; end; ...; class B; def get = 2; end`, at the top level, or a module's own `def self.m`) | a call the program makes as it loads (a top-level statement, a class or module body, a required file's top level, a block run there at once) reaches the definition in effect where it runs, on any receiver: a subclass's call before the subclass overrides the method reaches the superclass's, and one after a module is prepended reaches the module's. An alias made between the two names the earlier definition. The earlier definition's own body, which runs only before the next `def`, reaches the definitions in effect there, unless the program names the method by a Symbol or a String or computes a method name (then its receiverless calls of its own name reach that body, and its other calls the last definitions) | any other call in a method body reaches the last definition, whenever it runs: such a body usually runs after the last definition, and which definition is in effect when it runs is a run-time question. A method the language calls for a call (`initialize` for `new`, `to_s` for interpolation) is the last definition too |
 | `Enumerable#each_entry` on a user class whose `#each` yields MULTIPLE values | yields them spread, as `#each` does, rather than packed into an array | on every builtin enumerable (Array/Hash/Range/Enumerator/Dir) `#each` yields one value per element, so `each_entry` is compiled as `each` and matches CRuby exactly. The difference only shows for a user `#each` that does `yield a, b`, where CRuby's `each_entry` hands the block `[a, b]`. Packing needs the yield arity of the user's `#each`, which is a static property of its body |
 | `redo` in the block of an iterator whose emitter walks the body itself (a lazy pipeline's stages, `chunk_while`, `transform_values`, `Array.new`, ...) | refused at compile time, naming the line | `redo` re-runs the body in place, which needs a label after the block's setup. `each`, `times`, `upto`, `map`, `select`, `reject`, `find`, `flat_map`, `sum`, `inject`, `sort_by`, `uniq`, a comparator for `sort`, `min` or `max`, `bsearch`, `gsub`, `map.with_index`, the in-place filters, `map!`, `fill`, `product`, `tap`, `each_char`, `each_index`, a user `yield` and the other iterators that go through the shared body emitters place one; each remaining emitter would need the same. Compiled as a `continue`, it used to leave the block as `next` does |
-| `StringIO#each_line` / `#each` / `#each_char` / `#each_byte` with NO block | `LocalJumpError`, where CRuby answers an `Enumerator` | the block forms are exact. Answering an Enumerator instead would make the method return either that or `self`, a union with no C slot. `io.readlines.each`, `io.read.each_char`, and `io.read.bytes` say the same thing and do have one |
+| `StringIO#each_line` / `#each` / `#each_char` / `#each_byte` / `#each_codepoint` with NO block | `LocalJumpError`, where CRuby answers an `Enumerator` | the block forms are exact. Answering an Enumerator instead would make the method return either that or `self`, a union with no C slot. `io.readlines.each`, `io.read.each_char`, and `io.read.bytes` say the same thing and do have one |
 | `StringIO#readpartial` / `#sysread` / `#read_nonblock` with a buffer argument | the data comes back as the result, but the caller's own buffer variable is not changed | the methods are plain Ruby in the stringio package, and a String parameter a package class's method changes is not yet passed by reference the way a user class's is. Through a value that may be a File or a StringIO (`def rd(io) = io.readpartial(n)` called with both) the three methods raise NoMethodError: that receiver takes the built-in IO arms, which don't see a package's plain-Ruby methods |
 | `StringIO.allocate` (`allocate` on a class whose instances are a native struct, a package's `native_struct` class) | refused at compile time, naming the form | `StringIO.new` constructs the object; ruby/spec's `allocate` + `send(:initialize)` form is not supported |
 | `IO::Buffer` | the full in-memory API, CRuby-faithful: `new` (INTERNAL/MAPPED flags), `get_value`/`set_value`/`get_values`/`set_values` over all 18 type symbols (little/big-endian, `u64` round-trips Bignums under `--int-overflow=promote`), `get_string`/`set_string` (NUL-safe binary), `resize`/`clear`/`copy`/`size`, `slice` (live views, safe across a source `resize`), `transfer`/`free`/`dup`, `<=>`/`==`, `hexdump`/`inspect`/`to_s`, the predicates, the tiling bitwise family (`&` `\|` `^` `~` and `and!`/`or!`/`xor!`/`not!`), `locked`, `IO::Buffer.for(string)`/.string/.size_of, the CRuby exception classes (`IO::Buffer::AccessError` etc.), and the IO integration: `#read`/`#write`/`#pread`/`#pwrite` against an IO (one syscall each, answering the count, 0 at EOF or -errno; a blocking read on a socket or pipe parks the green thread, and the buffer is locked for the duration) and `IO::Buffer.map(file, size, offset, flags)` as an mmap view (READONLY / SHARED / PRIVATE, default 0: writable and shared, as in CRuby; munmap'd by the finalizer; `resize` refused as for EXTERNAL). Passed to an `ffi_func` pointer argument, a buffer hands C its base address for the call ([FFI.md](FFI.md)). No `require` needed, as in CRuby. A literal type symbol compiles to a direct typed accessor (the wasm-runtime / binary-protocol hot path) | `#read` serves the bytes the IO's own stream already buffered before reading the descriptor (a `getc` followed by a `read` sees the next bytes); CRuby's reads the descriptor directly and can skip what its buffer holds. The block form of `IO::Buffer.for(string)` borrows the bytes for the duration of the block. Mutable strings are locked during the borrow, and frozen strings give a read-only view. Slices and transferred views retain the String after the block and stay valid while their bytes remain in the original allocation and within the String's current length. The form without a block returns a read-only copy; `each`/`each_byte`/`values` are block-form only (no Enumerator, as with StringIO); `get_string`'s third (encoding) argument is not accepted |
@@ -1443,8 +1443,9 @@ one class takes that class and its subclasses.
 
 A one-class hash's `values` is an object array of that class whatever is done
 with it. A call on it outside the set the pointer array compiles (`find { }`,
-`count { }`, `last(n)`, `any?`) runs on its elements boxed, as on a general
-Array.
+`count { }`, `last(n)`, `any?`) runs on the array boxed by reference, as
+above, when it takes a block, and on its elements boxed otherwise; a mutator
+outside that set is refused.
 
 #### A `Float::INFINITY` bound reports the other bound as a `Float`
 
@@ -2201,23 +2202,21 @@ machine word: `int64` on a 64-bit target, 32 bits on a 32-bit target) raises
 `Integer` or a `Float` raise `RangeError` (`time out of range`) past the
 `int64` range.
 
-#### Aliasing the regexp match globals
+#### Aliasing the special globals
 
-CRuby's `English` library aliases the punctuation match globals to readable
-names (`alias $MATCH $&`, etc.). In Spinel the match globals (`$&`, `` $` ``,
-`$'`, `$+`, `$~`) are not ordinary global-variable storage: a direct read lowers
-to a special regexp runtime accessor. Supporting `alias $name $&` would require a
-separate special-global alias mechanism plus broader `MatchData` compatibility,
-outside the intended AOT subset. Aliasing one of these globals is rejected at
-compile time rather than falling through to an undefined generated symbol:
+CRuby's `English` library gives the punctuation globals readable names
+(`alias $ERROR_INFO $!`, `alias $MATCH $&`, ...). The special globals aren't
+ordinary global-variable storage: codegen reads each by its node kind and
+name. So the front end resolves an alias of one before the node table
+(`sp_gvar_alias_collect`, src/spinel_parse.c). Every file's `alias $NEW
+$special` is collected first, and a read of `$NEW` anywhere in the program is
+then a read of `$special` (a write of `$NEW`, a write of `$special`).
+`require "English"` works this way.
 
-```
-$ spinel uses_english.rb
-Error: global aliasing of regexp special globals is not supported (alias $MATCH $&)
-```
-
-Direct reads of the match globals work as usual; only aliasing them is
-unsupported, so `require "English"` does not compile.
+The specials Spinel refuses to read today (`$@`, `$\`, `$.`, `$>`, `$<`, `$*`)
+are refused under their English names too (`$ERROR_POSITION`, `$ORS`, `$NR`,
+`$DEFAULT_OUTPUT`, `$DEFAULT_INPUT`, `$ARGV`). An alias between two ordinary
+globals still shares one storage slot (`register_globals_consts`).
 
 #### Block returns in required files
 

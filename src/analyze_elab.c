@@ -4539,6 +4539,27 @@ static int lr_name_runs_stored_block(const char *name) {
   return core_method_vis("Enumerator", name, 0, NULL) > 0 || core_method_vis("Enumerable", name, 0, NULL) > 0;
 }
 
+static int lr_body_defines_as(Compiler *c, int def, int direct, int depth, const char *key);
+
+/* Is def node `def`, at point p, one the walk has not reached (no point
+   yet, or one past the frontier) at the top of the load: a statement of a
+   file's top level or of a class or module body, those bodies nested only
+   in statements of the same kind up to the file (no method body, block,
+   conditional, begin, `class << x` or call around it)? */
+static int lr_def_ahead(Compiler *c, int def, LoadPoint p) {
+  LoadRecord *r = c->lrec;
+  const int *par = lr_par(c, 1);
+  if (!par || def >= r->n || nt_kind(c->nt, def) != NK_DefNode || !(p.region < 0 || p.seq >= r->frontier)) return 0;
+  int up = par[def];
+  if (up < 0 || nt_kind(c->nt, up) != NK_StatementsNode) return 0;
+  for (; up >= 0; up = up < r->n ? par[up] : -1) {
+    NodeKind k = nt_kind(c->nt, up);
+    if (k == NK_ProgramNode) return 1;
+    if (k != NK_StatementsNode && k != NK_ClassNode && k != NK_ModuleNode) return 0;
+  }
+  return 0;
+}
+
 static int lr_callee_defines(Compiler *c, const char *name, int direct, int depth) {
   LoadRecord *r = c->lrec;
   int o = 0;
@@ -4595,9 +4616,16 @@ static int lr_callee_defines(Compiler *c, const char *name, int direct, int dept
          has not reached yet would be kept) */
       int tree = direct == LR_DEFINES_TREE,
           held = !tree && !r->recorded && p.region < 0 && nt_kind(c->nt, d[i].node) == NK_DefNode && lr_body_holds(c, d[i].node) && lr_body_held(c, d[i].node);
-      if (!tree && !r->recorded && (p.region < 0 ? !held : p.seq >= r->frontier))
+      /* (one the walk has not reached, at the top of the load, is
+         answered by its body, as a reached def is: a call before it runs
+         another method of the name, which the names hold too, so its body
+         only adds to the answer. That answer is kept apart from the one
+         asked once the walk has reached it) */
+      if (!tree && !r->recorded && !held && !r->watch && lr_def_ahead(c, d[i].node, p))
+        o = lr_most(o, lr_body_defines_as(c, d[i].node, direct, depth + 1, direct ? "ahead-direct" : "ahead"));
+      else if (!tree && !r->recorded && (p.region < 0 ? !held : p.seq >= r->frontier))
         return LR_OPAQUE_DEFINES;
-      o = lr_most(o, lr_body_defines(c, d[i].node, direct, depth + 1));
+      else o = lr_most(o, lr_body_defines(c, d[i].node, direct, depth + 1));
       if (o == LR_OPAQUE_DEFINES) return o;
     }
   }
@@ -4660,6 +4688,43 @@ static int lr_variable_op_write(NodeKind k) {
   return k == NK_InstanceVariableOperatorWriteNode || k == NK_ClassVariableOperatorWriteNode;
 }
 
+/* The name a super at node n calls the next method of: the name of the def
+   around it (an alias of the def runs it too, and its super still looks up
+   the def's name), through the blocks of plain calls between them, as a
+   super in a block is its method's. NULL where the tree does not tell: no
+   def around it, or a lambda, or the block of a call that may make a
+   method of the block or run it on another self (a send, an eval or exec,
+   a definer or another load effect, a `new` or a `define`) between them;
+   and for a name whose call the record reads by its arguments (a send's
+   name, inject's and reduce's operator), which a super passes on unseen,
+   or one a builtin may answer by running a block the program stored
+   (lr_name_runs_stored_block), but initialize: a builtin's (Enumerator's,
+   Thread's, Fiber's, Hash's) runs or keeps the block it is given, the
+   caller's, and one that walks its argument (Set's) walks it as a call of
+   each on the argument does, which its caller's ask reads */
+static const char *lr_super_name(Compiler *c, int n) {
+  const NodeTable *nt = c->nt;
+  const int *par = lr_par(c, 1);
+  int lim = c->lrec->n;
+  for (int p = par && n >= 0 && n < lim ? par[n] : -1; p >= 0 && p < lim; p = par[p]) {
+    NodeKind k = nt_kind(nt, p);
+    if (k == NK_DefNode) {
+      const char *nm = nt_str(nt, p, "name");
+      if (!nm || is_send_family(nm) || sp_streq(nm, "inject") || sp_streq(nm, "reduce") ||
+          (lr_name_runs_stored_block(nm) && !sp_streq(nm, "initialize")))
+        return NULL;
+      return nm;
+    }
+    if (k == NK_LambdaNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode || k == NK_ProgramNode) return NULL;
+    if (k == NK_BlockNode) {
+      int call = par[p];
+      const char *cn = call >= 0 && call < lim && nt_kind(nt, call) == NK_CallNode ? nt_str(nt, call, "name") : NULL;
+      if (!cn || is_send_family(cn) || is_load_effect_call(cn) || sp_streq(cn, "new") || sp_streq(cn, "define")) return NULL;
+    }
+  }
+  return NULL;
+}
+
 /* What may node n, run, do (lr_body_defines): 0 nothing, LR_OPAQUE_WRITES
    write an instance variable or a class variable, LR_OPAQUE_DEFINES define
    or write anything else. With direct, the runtime's own calls back into the
@@ -4689,7 +4754,13 @@ static int lr_node_defines(Compiler *c, int n, int direct, int depth) {
   }
   if ((k == NK_DefNode || lr_body_call(c, n) >= 0) && (tree || lr_body_held(c, n))) return 0;   /* (the record follows it) */
   int word = k == NK_CallNode && lr_body_word(nt, n) && (tree || lr_body_held(c, n));   /* (it follows the word, and asks its defs) */
-  for (int i = 0; i < (int)(sizeof kinds / sizeof *kinds); i++) if (k == kinds[i]) return LR_OPAQUE_DEFINES;
+  /* (a super calls the next method of its def's name: what the program's
+     methods of that name may do, a builtin's among them, as a call of the
+     name does, lr_call_defines. The block it passes on is the def's
+     caller's, which that caller's ask reads where it is written) */
+  const char *sup = k == NK_SuperNode || k == NK_ForwardingSuperNode ? lr_super_name(c, n) : NULL;
+  if (sup) o = lr_most(o, lr_call_defines(c, sup, direct, depth));
+  else for (int i = 0; i < (int)(sizeof kinds / sizeof *kinds); i++) if (k == kinds[i]) return LR_OPAQUE_DEFINES;
   for (int i = 0; i < nc; i++) if (k == ck[i]) return LR_OPAQUE_DEFINES;
   if (k == NK_BlockArgumentNode && nt_kind(nt, nt_ref(nt, n, "expression")) != NK_SymbolNode) return LR_OPAQUE_DEFINES;   /* a block passed on */
   /* (a hook call grafted after a body's def, lr_body_hook, is past the
@@ -4755,7 +4826,11 @@ static int lr_node_defines(Compiler *c, int n, int direct, int depth) {
    the check to the root. */
 static int lr_body_defines(Compiler *c, int def, int direct, int depth) {
   LoadRecord *r = c->lrec;
-  const char *key = r->watch ? r->watch_key[direct != 0] : direct == LR_DEFINES_TREE ? "tree" : direct ? "direct" : "";
+  return lr_body_defines_as(c, def, direct, depth, r->watch ? r->watch_key[direct != 0] : direct == LR_DEFINES_TREE ? "tree" : direct ? "direct" : "");
+}
+/* ...memoized under key */
+static int lr_body_defines_as(Compiler *c, int def, int direct, int depth, const char *key) {
+  LoadRecord *r = c->lrec;
   const LrHist *h = lr_hist(r, LR_KEY_DEFINES, def, key, 0);
   if (h && h->n) {
     /* (a def asked while it is asked: the cycle's guess, which the asker's
@@ -13538,6 +13613,111 @@ static int lr_frame_builder(const NodeTable *nt, int frame) {
   return (k == NK_ConstantWriteNode || k == NK_LocalVariableWriteNode) && class_def_is_record_call(nt, nt_ref(nt, frame, "value"));
 }
 
+/* Is statement s of a hook's body a plain extend of the class the hook
+   fires on, `base.extend M, ...`: every module named, as the hook's own
+   lexical scope resolves it (lr_class_ref_at climbs to the body the clone
+   was made from), with no extended hook live at p, no extend_object of
+   its own and no method_defined? of its own to become the class's, on a
+   class with no extend of its own? Such a statement gives
+   the class singleton methods only: it changes no answer of
+   method_defined? on it. */
+static int lr_hook_plain_extend(Compiler *c, int s, const char *param, int cls, LoadPoint p) {
+  const NodeTable *nt = c->nt;
+  if (s < 0 || nt_kind(nt, s) != NK_CallNode || nt_ref(nt, s, "block") >= 0) return 0;
+  const char *nm = nt_str(nt, s, "name");
+  int r = nt_ref(nt, s, "receiver");
+  if (!nm || !sp_streq(nm, "extend") || r < 0 || nt_kind(nt, r) != NK_LocalVariableReadNode ||
+      !nt_str(nt, r, "name") || !sp_streq(nt_str(nt, r, "name"), param)) return 0;
+  int args = nt_ref(nt, s, "arguments"), ac = 0;
+  const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &ac) : NULL;
+  if (!av || ac < 1 || elab_method_at(c, cls, "extend", 1, p, NULL) != ELAB_NO) return 0;
+  for (int i = 0; i < ac; i++) {
+    NodeKind k = nt_kind(nt, av[i]);
+    if (k != NK_ConstantReadNode && k != NK_ConstantPathNode) return 0;
+    int mod = lr_class_ref_at(c, av[i], NULL);
+    if (mod < LR_MAIN || mod >= c->nclasses || !comp_class_is_module(c, &c->classes[mod])) return 0;
+    if (lr_hook_live(c, mod, "extended", p, NULL) || elab_method_at(c, mod, "extend_object", 1, p, NULL) != ELAB_NO) return 0;
+    /* (its instance methods become the class's singleton methods: a predicate
+       among them answers the guard itself, and one it or a module it
+       includes undefines stops the lookup short of Module's: LR_MIXIN_STOPS
+       keeps that stop, which the plain lookup drops) */
+    static const char *const preds[] = { "method_defined?", "public_method_defined?" };
+    for (int q = 0; q < 2; q++) {
+      const LrDef *d = NULL;
+      int unsure = 0, o = lr_search_one(c, mod, 0, preds[q], -1, p, p.region < 0, 0, &d, 0, &unsure, LR_MIXIN_STOPS);
+      if (o != ELAB_NO || unsure) return 0;
+    }
+  }
+  return 1;
+}
+
+/* A guard of the hook's body on the includer's method table, `base.include M
+   unless base.method_defined?(:m)` (`if` too; public_method_defined?
+   likewise): the question is of the class the hook fires on, at the mixin,
+   which the record answers there -- a method the class holds or inherits,
+   public or protected (a private one is not defined to method_defined?), or
+   none. The predicate becomes the literal, which the walk reads as no
+   condition (nt_pred_const): the mixin under it surely runs, or surely does
+   not, and a capture of m on the class binds through it. One the record
+   cannot decide (a def under a condition, a visibility word the run decides)
+   stays a condition, as before. Only a guard among the body's own
+   statements, on the parameter, with a literal name and the default inherit,
+   is asked, of a class whose singleton the record shows no method_defined?
+   of its own on; a name every object answers is the core's table, not the
+   record's, and is left alone. The record shows the class as the mixin
+   finds it, so only the guards ahead of any statement of the hook that
+   calls anything (an include ahead of the guard may bring the method, a
+   call may define it), but for a plain extend of the class
+   (lr_hook_plain_extend: ActiveSupport::Concern's append_features runs
+   one ahead of every included hook), are answered; the ones after such a
+   statement stay conditions, as do the guards of a hook a statement fires
+   among other modules' (`include A, B`: B's hook runs first). */
+static void lr_hook_guard_fold_stmt(Compiler *c, int s, const char *param, int cls, LoadPoint p) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  NodeKind k = nt_kind(nt, s);
+  if (k != NK_IfNode && k != NK_UnlessNode) return;
+  int e = nt_ref(nt, s, "predicate");
+  if (e < 0 || nt_kind(nt, e) != NK_CallNode || nt_ref(nt, e, "block") >= 0) return;
+  const char *nm = nt_str(nt, e, "name");
+  int pub = nm && sp_streq(nm, "public_method_defined?");
+  if (!nm || (!pub && !sp_streq(nm, "method_defined?"))) return;
+  int r = nt_ref(nt, e, "receiver");
+  if (r < 0 || nt_kind(nt, r) != NK_LocalVariableReadNode || !nt_str(nt, r, "name") ||
+      !sp_streq(nt_str(nt, r, "name"), param)) return;
+  int args = nt_ref(nt, e, "arguments"), ac = 0;
+  const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &ac) : NULL;
+  if (!av || ac < 1 || ac > 2 || (ac == 2 && nt_kind(nt, av[1]) != NK_TrueNode)) return;
+  const char *m = nt_kind(nt, av[0]) == NK_SymbolNode ? nt_str(nt, av[0], "value") :
+                  nt_kind(nt, av[0]) == NK_StringNode ? nt_str(nt, av[0], "content") : NULL;
+  if (!m || builtin_object_method_known(m)) return;
+  /* (a class that defines the predicate itself answers it itself) */
+  if (elab_method_at(c, cls, nm, 1, p, NULL) != ELAB_NO) return;
+  int o = elab_method_at(c, cls, m, 0, p, NULL), ans;
+  if (o == ELAB_NO) ans = 0;
+  else if (o == ELAB_YES) {
+    int vis = elab_method_vis_at(c, cls, m, 0, p);
+    if (vis < 0) return;
+    ans = pub ? vis == SP_VIS_PUBLIC : vis != SP_VIS_PRIVATE;
+  }
+  else return;
+  comp_def_asked_add(c, m);
+  nt_node_reset(nt, e, ans ? "TrueNode" : "FalseNode");
+}
+
+static void lr_hook_guard_fold(Compiler *c, int body, const char *param, int cls, LoadPoint p) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int n = 0, one = body;
+  const int *st = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+  if (!st) { st = &one; n = body >= 0; }
+  for (int i = 0; i < n; i++) {
+    lr_hook_guard_fold_stmt(c, st[i], param, cls, p);
+    /* (a statement that calls anything may have changed the class's table:
+       the guards after it ask of a class the record does not show; an
+       extend of modules whose extended hook is not live has not) */
+    if (nt_subtree_has_kind(nt, st[i], NK_CallNode) && !lr_hook_plain_extend(c, st[i], param, cls, p)) break;
+  }
+}
+
 /* The hook a mixin event v fires, after the mixin statement node in the body
    of frame (a class or module header), at point p: the version live on the
    module's singleton there (lr_hook_live) or none. A `def self.<hook>(base)`
@@ -13594,6 +13774,13 @@ static void lr_fire_mixin(Compiler *c, const LrEvent *v, int node, int frame, Lo
   if (hb < 0) return;   /* an empty hook: nothing to run */
   int clone = nt_clone_subtree(nt, hb);
   if (clone < 0) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  /* (a statement that mixes in several modules fires their hooks in turn,
+     the last module's first, before the walk records any: a guard of one may
+     ask after another's include, so only a lone module's hook is folded;
+     before the parameter's reads become the class's name) */
+  int ma = nt_ref(nt, node, "arguments"), mn = 0;
+  const int *mv = ma >= 0 ? nt_arr(nt, ma, "arguments", &mn) : NULL;
+  if (mv && mn == 1 && nt_kind(nt, mv[0]) != NK_SplatNode) lr_hook_guard_fold(c, clone, param, v->cls, p);
   InclSubst is = { param, NULL, v->arg, hdr, base };
   incl_subst(c, nt, clone, &is, 1);
   const char *hl = nt_str(nt, dn, "locals");

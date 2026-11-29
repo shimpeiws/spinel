@@ -408,8 +408,7 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       buf_puts(b, "sp_file_chown("); emit_path_expr(c, argv[2], b); buf_puts(b, ", ");
       for (int ci = 0; ci < 2; ci++) {
         if (ci) buf_puts(b, ", ");
-        if (nt_kind(nt, argv[ci]) == NK_NilNode) buf_puts(b, "-1LL");
-        else emit_int_expr(c, argv[ci], b);
+        emit_chown_id(c, argv[ci], b);
       }
       buf_puts(b, ")"); return 1;
     }
@@ -1476,6 +1475,19 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
     if (sp_streq(name, "euid") && argc == 0) { buf_puts(b, "((sp_int)geteuid())"); return 1; }
     if (sp_streq(name, "egid") && argc == 0) { buf_puts(b, "((sp_int)getegid())"); return 1; }
     if (sp_streq(name, "getpgrp") && argc == 0) { buf_puts(b, "((sp_int)getpgrp())"); return 1; }
+    /* the process group calls and the title (lib/sp_cold.c) */
+    if (sp_streq(name, "getpgid") && argc == 1) {
+      buf_puts(b, "sp_process_getpgid("); emit_int_expr(c, argv[0], b); buf_puts(b, ")"); return 1;
+    }
+    if (sp_streq(name, "setpgid") && argc == 2) {
+      buf_puts(b, "sp_process_setpgid("); emit_int_expr(c, argv[0], b); buf_puts(b, ", ");
+      emit_int_expr(c, argv[1], b); buf_puts(b, ")"); return 1;
+    }
+    if (sp_streq(name, "setsid") && argc == 0) { buf_puts(b, "sp_process_setsid()"); return 1; }
+    if (sp_streq(name, "setproctitle") && argc == 1) {
+      buf_puts(b, "sp_process_setproctitle(sp_poly_arg_str_handle("); emit_boxed(c, argv[0], b); buf_puts(b, "))"); return 1;
+    }
+    if (sp_streq(name, "argv0") && argc == 0) { buf_puts(b, "sp_process_argv0()"); return 1; }
     if (sp_streq(name, "getsid") && argc <= 1) {
       buf_puts(b, "((sp_int)getsid(");
       if (argc == 1) emit_int_expr(c, argv[0], b); else buf_puts(b, "0");

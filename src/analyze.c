@@ -6983,10 +6983,12 @@ static int qc_program_defines_struct_or_data(const NodeTable *nt, const char *le
    qualifies: beside a top-level G, `Values.const_set(:G, 13)` is Values's G
    and leaves G alone. M is a constant naming Object or a class or module the
    program defines, so it is a module whichever way the call runs. A program
-   that defines a const_set of its own keeps its calls. */
+   that defines a const_set of its own where a class or module value could
+   reach it (ct_method_defined_for_class_values) keeps its calls; one a
+   plain class gives its instances (an options object's accessor of every
+   name) does not. */
 int desugar_const_set_write_gate(Compiler *c, LowerCtx *lc) {
-  (void)lc;
-  return !ct_method_defined(c->nt, "const_set");
+  return !ct_method_defined_for_class_values(c->nt, lower_parents(c, lc), "const_set");
 }
 int desugar_const_set_write_left(Compiler *c, LowerCtx *lc, int id) {
   const NodeTable *nt = c->nt;
@@ -37729,8 +37731,10 @@ static int reassert_rbs_param_seeds(Compiler *c) {
 /* Names whose miss answers nil while the type stays TY_INT (a search index, a
    pop off an empty array): the slot they leave holds nil. */
 /* A File::Stat field on an IO (or a boxed value the call reaches one
-   through) and `File.size?` answer nil where the stat fails or the file is
-   empty: the runtime's sp_stat_field / sp_file_size_q answer an sp_oint. */
+   through), `File.size?` and `File.world_readable?` / `world_writable?`
+   answer nil where the stat fails, the file is empty or others may not read
+   or write it: the runtime's sp_stat_field / sp_file_size_q /
+   sp_file_world_* answer an sp_oint. */
 int file_stat_nil_call(Compiler *c, int v) {
   const NodeTable *nt = c->nt;
   if (v < 0 || nt_kind(nt, v) != NK_CallNode || nt_ref(nt, v, "block") >= 0) return 0;
@@ -37739,7 +37743,11 @@ int file_stat_nil_call(Compiler *c, int v) {
   if (!nm || rc < 0) return 0;
   int args = nt_ref(nt, v, "arguments"), argc = 0;
   if (args >= 0) nt_arr(nt, args, "arguments", &argc);
-  if (sp_streq(nm, "size?") && argc == 1 && nt_kind(nt, rc) == NK_ConstantReadNode) {
+  /* File.size? / File.world_readable? / File.world_writable?: sp_oint too
+     (sp_file_size_q, sp_file_world_readable / _writable), nil where the
+     file is missing or empty / others may not read or write it */
+  if ((sp_streq(nm, "size?") || sp_streq(nm, "world_readable?") || sp_streq(nm, "world_writable?")) &&
+      argc == 1 && nt_kind(nt, rc) == NK_ConstantReadNode) {
     const char *cn = nt_str(nt, rc, "name");
     return cn && (sp_streq(cn, "File") || sp_streq(cn, "FileTest"));
   }

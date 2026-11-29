@@ -12237,8 +12237,8 @@ static int desugar_builtin_method_obj(Compiler *c) {
          every boxed call of the program: a splat anywhere made it an
          Integer, and a String the program passed found no way in (the call
          raised NoMethodError for the Method). */
-      if (sp_streq(ksym, "puts") || sp_streq(ksym, "print") || sp_streq(ksym, "p") || sp_streq(ksym, "pp"))
-        knf = BAM_VARIADIC;
+      int kout = sp_streq(ksym, "puts") || sp_streq(ksym, "print") || sp_streq(ksym, "p") || sp_streq(ksym, "pp");
+      if (kout) knf = BAM_VARIADIC;
       int kparams, kargs;
       /* `&__bam_b` always, as the Method's own wrapper takes it: a call
          lane the sites do not name (a boxed read) carries a block too */
@@ -12257,11 +12257,16 @@ static int desugar_builtin_method_obj(Compiler *c) {
       }
       /* `&__bam_b` is NULL where the call passed no block, which CRuby
          treats as no block at all: the body branches on it (the same
-         shape as the Method's wrapper's) */
-      int kbcall = nt_clone_subtree(nt, kcall);
-      nt_node_set_ref(nt, kbcall, "block", bam_blk_fwd(nt));
+         shape as the Method's wrapper's). Kernel's output functions
+         never call a passed block (`p(1, &b)` prints 1 and leaves b
+         alone), so their wrapper does not branch: a `&__bam_b` on the
+         call has no emit lane. */
       int kbody = nt_new_node(nt, "StatementsNode");
-      {
+      if (kout) {
+        nt_node_set_arr(nt, kbody, "body", &kcall, 1);
+      } else {
+        int kbcall = nt_clone_subtree(nt, kcall);
+        nt_node_set_ref(nt, kbcall, "block", bam_blk_fwd(nt));
         int kpred = nt_new_node(nt, "LocalVariableReadNode");
         nt_node_set_str(nt, kpred, "name", "__bam_b");
         int kts = nt_new_node(nt, "StatementsNode"), kes = nt_new_node(nt, "StatementsNode");
@@ -12493,12 +12498,20 @@ static int desugar_builtin_method_obj(Compiler *c) {
       else if (num_only && builtin_numeric_arity(sym, &sym_arity)) have_arity = 1;
       else if (bcls && builtin_enumerable_owns(bcls, sym) && builtin_enumerable_arity(sym, &sym_arity)) have_arity = 1;
       if (!have_arity) {
-        /* a name the per-class facts leave out keeps the builtin's own
-           accepted count (is_a? on an IO-family receiver has no File row):
-           without it a wrapper of no call sites forwarded zero arguments
-           and the body's `m()` could not compile */
+        /* the receiver class's own spec row answers first -- TrueClass's
+           to_s is zero-arg where the name-level span below reads
+           Integer's (0..1) row too. A name no per-class row answers keeps
+           the builtin's shared accepted count (is_a? on an IO-family
+           receiver has no File row): without it a wrapper of no call
+           sites forwarded zero arguments and the body's `m()` could not
+           compile */
         int mn = -1, mx = -1;
-        if (builtin_recv_arity_span(sym, &mn, &mx) && mn >= 0) {
+        const char *le = NULL, *he = NULL;
+        const char *acls = owner_name ? owner_name
+                       : io_family_name(bcls) ? "File" : bcls;
+        if (acls) builtin_class_arity_spec(acls, sym, &mn, &mx, &le, &he);
+        if (mn < 0) builtin_recv_arity_span(sym, &mn, &mx);
+        if (mn >= 0) {
           sym_arity = mx >= 0 && mn == mx ? mn : -1;
           have_arity = 1;
         }
@@ -12711,11 +12724,11 @@ static int desugar_builtin_method_obj(Compiler *c) {
         if (bsp >= 0) splat_dispatch_on_length(c, bcall, &bsp, 1, 0, nt_ref(nt, bsp, "expression"));
       }
     }
-    /* the `&__bam_b` arm and the no-block arm answer different value types
-       where the builtin's own does (an Enumerator beside each's iterated
-       answer): the Method's call lanes box the return by its stamped kind
-       anyway, so the wrapper's return is boxed for both */
-    if (!ws->ret_rbs_seeded) { scope_set_ret(ws, TY_POLY); ws->ret_rbs_seeded = 1; ws->ret_rbs_type = TY_POLY; }
+    /* the `&__bam_b` arm and the no-block arm may answer different value
+       types (an Enumerator beside each's iterated answer): the body's
+       if-expression already joins them, so the wrapper keeps the inferred
+       type rather than a forced TY_POLY, which callers then refuse or
+       re-box */
     /* retarget the Method at the wrapper */
     int argsn = nt_ref(nt, id, "arguments");
     int an = 0;
@@ -45806,7 +45819,7 @@ static int splat_dispatch_on_length(Compiler *c, int id, const int *argv, int ar
      (`size`, `keys`) ignores a block, so its one arm takes it too. */
   /* a spec name that takes none is one of these too (`each`, `map`: the
      `&b` a Method's wrapper or a delegator forwards rides its one arm) */
-  int none = !odyn && ctor < 0 && hi == 0;
+  int none = !odyn && !spec && ctor < 0 && hi == 0;
   if (blk >= 0 && !subst && nt_kind(nt, blk) == NK_BlockArgumentNode &&
       (sp_streq(cnm, "[]") || sp_streq(cnm, "slice") || (sp_streq(cnm, "fetch") && sp_at == 1) || none)) {
     int bx = nt_ref(nt, blk, "expression");

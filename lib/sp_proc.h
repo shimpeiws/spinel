@@ -453,6 +453,9 @@ static inline sp_bool sp_bm_same(const sp_BoundMethod *x, const sp_BoundMethod *
   /* (a Symbol receiver is held as its id: :a, id 0, and the Integer 0 under
      object_id are two receivers) */
   if (!x->held && (x->self_kind == SP_BM_SELF_SYM) != (y->self_kind == SP_BM_SELF_SYM)) return 0;
+  /* An id-boxed class has a NULL self word, just like nil or integer zero,
+     but its identity is kept in self_cls. */
+  if (!x->held && (x->self_kind == SP_BM_SELF_CLASS) != (y->self_kind == SP_BM_SELF_CLASS)) return 0;
   if (x->held) {
     /* the receivers are the elements of two holders, equal as CRuby's
        Method#== reads them: one value (an immediate's bits, or one object) */

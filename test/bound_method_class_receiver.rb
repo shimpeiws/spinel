@@ -19,5 +19,20 @@ p Object.instance_method(:itself2).bind(w).call
 
 # two binds of one class are equal; of two classes are not
 u = Object.instance_method(:itself2)
-p u.bind(v) == u.bind([String, 3][ARGV.length])
-p u.bind(v) == u.bind([Integer, 3][ARGV.length])
+m = u.bind(v)
+same_class = u.bind([String, 3][ARGV.length])
+p m == same_class
+p m.hash == same_class.hash
+p m == u.bind([Integer, 3][ARGV.length])
+
+# These receivers also have a zero self word, but only one is a class.
+on_nil = u.bind([nil, 3][ARGV.length])
+on_zero = u.bind([0, "x"][ARGV.length])
+p m == on_nil
+p on_nil == m
+p m.eql?(on_nil)
+p on_nil.eql?(m)
+p m == on_zero
+p on_zero == m
+p m.eql?(on_zero)
+p on_zero.eql?(m)

@@ -2338,7 +2338,7 @@ static sp_bool sp_io_responds(sp_File *f, const char *m, int typed) {
     NULL };
   static const char *const iom[] = { "<<", "advise", "autoclose?", "binmode",
     "binmode?", "close", "close_on_exec?", "close_read", "close_write", "closed?",
-    "each", "each_byte", "each_char", "each_line", "eof", "eof?", "fcntl",
+    "each", "each_byte", "each_char", "each_line", "eof", "eof?", "external_encoding", "fcntl",
     "fdatasync", "fileno", "flush", "fsync", "getbyte", "getc", "gets", "isatty",
     "lineno", "path", "pos", "pos=", "pread", "print", "printf", "putc", "puts",
     "pwrite", "read", "read_nonblock", "readbyte", "readchar", "readline",
@@ -2384,7 +2384,7 @@ static sp_bool sp_io_responds(sp_File *f, const char *m, int typed) {
   /* Not in iom: CRuby answers false for both until io/console is required. */
 #ifdef SP_FEATURE_IO_CONSOLE
   {
-    static const char *const consolem[] = { "noecho", "raw", "winsize", "winsize=",
+    static const char *const consolem[] = { "noecho", "raw", "raw!", "winsize", "winsize=",
       NULL };
     if (sp_str_in_list(m, consolem)) return 1;
   }
@@ -2521,7 +2521,14 @@ static sp_bool sp_poly_responds_builtin(sp_RbVal v, const char *m) {
     "size", "string", "to_a", "values_at", NULL };
   const char *cn;
   if (!m) return 0;
-  if (sp_str_in_list(m, uni)) return 1;
+  if (sp_str_in_list(m, uni)) {
+    /* a blank slate's object (class X < BasicObject) answers BasicObject's
+       own names and its class's, not Object's (#12789) */
+    if (sp_blank_slate_fn && v.tag == SP_TAG_OBJ && v.cls_id >= 0 && sp_blank_slate_fn(v.cls_id, m))
+      return sp_str_in_list(m, (const char *const[]){ "==", "!=", "!", "equal?", "instance_eval",
+                                                       "instance_exec", "__send__", "__id__", NULL });
+    return 1;
+  }
   cn = sp_poly_class_name(v);
   if (!cn) return 0;
   /* an Array subclass instance boxed as its Array answers Array's names
@@ -6057,6 +6064,51 @@ static sp_RbVal sp_poly_encoding(sp_RbVal v) {
   return sp_box_encoding(sp_str_is_binary(sp_poly_recv_s(v, "encoding")) ? sp_encoding_binary() : sp_encoding_utf8());
 }
 
+/* Encoding.compatible?(a, b): the encoding a concatenation of the two would
+   take, or nil, by CRuby's enc_compatible_latter over the operands spinel
+   has: a String (its bytes decide, 7-bit or not, empty or not), a Symbol
+   (US-ASCII when its name is all ASCII, UTF-8 otherwise), a Regexp (its
+   compiled encoding) and an Encoding; anything else answers nil. Every
+   encoding here is ASCII-compatible. The String operand is read first for
+   its coderange whichever side it is on, while each encoding keeps its
+   side, as CRuby's does. */
+static const char *sp_enc_compat_name(sp_RbVal v, int *isstr) {
+  *isstr = 0;
+  if (v.tag == SP_TAG_ENCODING) return v.v.s;
+  if (sp_rbval_is_string(v)) { *isstr = 1; const char *s = sp_rbval_string_bytes(v); return sp_str_is_binary(s ? s : sp_str_empty) ? sp_encoding_binary().name : sp_encoding_utf8().name; }
+  if (v.tag == SP_TAG_SYM || (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_REGEX && v.v.p)) {
+    sp_RbVal e = sp_poly_encoding(v);
+    return e.tag == SP_TAG_ENCODING ? e.v.s : NULL;
+  }
+  return NULL;
+}
+static SP_UNUSED sp_RbVal sp_encoding_compatible(sp_RbVal o1, sp_RbVal o2) {
+  SP_GC_ROOT_RBVAL(o1); SP_GC_ROOT_RBVAL(o2);
+  int isstr1, isstr2;
+  const char *e1 = sp_enc_compat_name(o1, &isstr1), *e2 = sp_enc_compat_name(o2, &isstr2);
+  if (!e1 || !e2) return sp_box_nil();
+  sp_RbVal r1 = sp_box_encoding((sp_Encoding){ e1 }), r2 = sp_box_encoding((sp_Encoding){ e2 });
+  if (strcmp(e1, e2) == 0) return r1;
+  const char *s1 = isstr1 ? sp_rbval_string_bytes(o1) : NULL, *s2 = isstr2 ? sp_rbval_string_bytes(o2) : NULL;
+  if (s1 == NULL) s1 = sp_str_empty;
+  if (s2 == NULL) s2 = sp_str_empty;
+  if (isstr2 && sp_str_byte_len(s2) == 0) return r1;
+  if (isstr1 && isstr2 && sp_str_byte_len(s1) == 0) return sp_str_ascii_only(s2) ? r1 : r2;
+  if (!isstr2 && strcmp(e2, sp_encoding_us_ascii().name) == 0) return r1;
+  if (!isstr1 && strcmp(e1, sp_encoding_us_ascii().name) == 0) return r2;
+  if (!isstr1) { const char *t = s1; s1 = s2; s2 = t; int ti = isstr1; isstr1 = isstr2; isstr2 = ti; }
+  if (isstr1) {
+    int cr1 = sp_str_ascii_only(s1) ? 7 : 8;
+    if (isstr2) {
+      int cr2 = sp_str_ascii_only(s2) ? 7 : 8;
+      if (cr1 != cr2) { if (cr1 == 7) return r2; if (cr2 == 7) return r1; }
+      if (cr2 == 7) return r1;
+    }
+    if (cr1 == 7) return r2;
+  }
+  return sp_box_nil();
+}
+
 static sp_RbVal sp_poly_case_conv(sp_RbVal v, const char *(*fn)(const char *), const char *meth) {
   if (v.tag == SP_TAG_SYM && sp_sym_name_fn && sp_json_sym_intern_fn)
     return sp_box_sym(sp_json_sym_intern_fn(fn(sp_sym_name_fn((sp_sym)v.v.i))));
@@ -7078,6 +7130,22 @@ static inline int sp_poly_is_range_kind(int cls_id) {
   return cls_id == SP_BUILTIN_RANGE || cls_id == SP_BUILTIN_FLOAT_RANGE || cls_id == SP_BUILTIN_STR_RANGE ||
          cls_id == SP_BUILTIN_TIME_RANGE || cls_id == SP_BUILTIN_OBJ_RANGE;
 }
+/* String#byteslice with its one argument boxed (`s.byteslice(bp..)`, bp an
+   Integer the analysis cannot type: the Range is built boxed): a Range of
+   any kind slices by its ends, nil for a beginless or endless side, as the
+   typed Range row does (sp_str_byteslice_range); anything else is the
+   Integer form, converted as the Integer row converts it. The Integer row
+   took every boxed argument before, and a Range raised its TypeError. */
+static SP_UNUSED const char *sp_str_byteslice_poly(const char *s, sp_RbVal a) {
+  if (a.tag == SP_TAG_OBJ && a.v.p && sp_poly_is_range_kind(a.cls_id)) {
+    SP_GC_ROOT_RBVAL(a);
+    sp_RbVal lo = sp_poly_range_begin_v(a), hi = sp_poly_range_end_v(a);
+    int lo_none = lo.tag == SP_TAG_NIL, hi_none = hi.tag == SP_TAG_NIL;
+    return sp_str_byteslice_range(s, lo_none ? 0 : sp_poly_arg_int_chk(lo), hi_none ? 0 : sp_poly_arg_int_chk(hi),
+                                  sp_poly_range_exclude_end_p(a) != 0, lo_none, hi_none);
+  }
+  return sp_str_byteslice1(s, sp_poly_arg_int_chk(a));
+}
 /* `try_convert` on a class known only at run time: the argument when it
    already is one of that class, nil otherwise, which is what the typed
    emitters answer for a constant receiver; Integer takes a Float through
@@ -8046,8 +8114,46 @@ static sp_float sp_poly_float_operand(sp_RbVal v) {
   return sp_poly_to_f(v);
 }
 /* Numeric#fdiv: both operands as Floats, always a Float result (#3767). */
+/* Integer#fdiv where either Integer is a Bignum, as CRuby's
+   rb_int_fdiv_double: divided by their gcd first, and then sp_int_fdiv's
+   where both fit in 64 bits; a Bignum over a Fixnum (below 2**62) divides
+   as doubles while the receiver's is finite; anything else is
+   big_fdiv_int's quotient of the receiver scaled to 128 to 192 bits by the
+   divisor scaled to 64 (both shifts floor, as Ruby's >>), converted with
+   one rounding. */
+static sp_float sp_bigint_fdiv(sp_Bigint *x, sp_Bigint *y) SP_COLD SP_NOINLINE;
+static sp_float sp_bigint_fdiv(sp_Bigint *x, sp_Bigint *y) {
+  if (sp_bigint_fits_int(x) && sp_bigint_fits_int(y)) return sp_int_fdiv(sp_bigint_to_int(x), sp_bigint_to_int(y));
+  sp_Bigint *g = sp_bigint_gcd(x, y);
+  if (!(sp_bigint_fits_int(g) && sp_bigint_to_int(g) <= 1)) { x = sp_bigint_div(x, g); y = sp_bigint_div(y, g); }
+  if (sp_bigint_fits_int(x) && sp_bigint_fits_int(y)) return sp_int_fdiv(sp_bigint_to_int(x), sp_bigint_to_int(y));
+  if (sp_bigint_fits_int(y)) {
+    int64_t iy = sp_bigint_to_int(y);
+    if (iy >= -(INT64_C(1) << 62) && iy < (INT64_C(1) << 62)) {
+      double dx = sp_bigint_to_double(x);
+      if (!isinf(dx)) return dx / (double)iy;
+    }
+  }
+  int64_t ey = (int64_t)sp_bigint_bit_length(sp_bigint_abs_v(y)) - 64;
+  if (ey) y = sp_bigint_shr(y, ey);
+  int64_t ex = (int64_t)sp_bigint_bit_length(sp_bigint_abs_v(x)) - 128;
+  if (ex > 64) ex -= 64;
+  else if (ex > 0) ex = 0;
+  if (ex) x = sp_bigint_shr(x, ex);
+  int neg = (sp_bigint_sign(x) < 0) != (sp_bigint_sign(y) < 0);
+  double d = sp_bigint_to_double(sp_bigint_div(sp_bigint_abs_v(x), sp_bigint_abs_v(y)));
+  int64_t e = ex - ey;
+  d = e > 4096 ? (d == 0.0 ? 0.0 : HUGE_VAL) : e < -4096 ? 0.0 : ldexp(d, (int)e);
+  return neg ? -d : d;
+}
 static sp_float sp_poly_fdiv(sp_RbVal a, sp_RbVal b) {
   { sp_RbVal _u; if (sp_poly_coerce_binop("fdiv", a, b, &_u)) return sp_poly_to_f(_u); }
+  /* (two Integers: the exact quotient, as the typed Integer#fdiv) */
+  if (a.tag == SP_TAG_INT && b.tag == SP_TAG_INT) return sp_int_fdiv(a.v.i, b.v.i);
+  if ((a.tag == SP_TAG_INT || a.tag == SP_TAG_BIGINT) && (b.tag == SP_TAG_INT || b.tag == SP_TAG_BIGINT) &&
+      !(b.tag == SP_TAG_INT && b.v.i == 0))
+    return sp_bigint_fdiv(a.tag == SP_TAG_INT ? sp_bigint_new_int(a.v.i) : (sp_Bigint *)a.v.p,
+                          b.tag == SP_TAG_INT ? sp_bigint_new_int(b.v.i) : (sp_Bigint *)b.v.p);
   /* sp_poly_numeric_p is int/float/bigint only, so a Rational receiver was
      turned away from a method it has -- by the guard of a function whose
      very next line knows how to divide one (sp_poly_to_f_with_rational). */
@@ -13502,6 +13608,21 @@ static sp_bool sp_poly_range_walks(sp_RbVal v) {
   return !r->nobeg && r->step == 0 && !r->fe;
 }
 sp_RbVal sp_dir_each_enumerator(sp_Dir *dir);
+/* The walker of a generator or endless Enumerator; nil for anything else
+   (the boxed select's walk, whose other receivers it renders as an Array) */
+static SP_UNUSED sp_RbVal sp_enum_walker_of(sp_RbVal v) {
+  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_ENUMERATOR && v.v.p) return sp_enum_walker_boxed(v);
+  return sp_box_nil();
+}
+/* sp_poly_iter_subject, but a generator or endless Enumerator as its walker
+   (the boxed map's walk, which reads its elements by sp_poly_iter_elem) */
+static SP_UNUSED sp_RbVal sp_poly_iter_subject_w(sp_RbVal v) {
+  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_ENUMERATOR && v.v.p) {
+    sp_RbVal w = sp_enum_walker_boxed(v);
+    if (w.tag != SP_TAG_NIL) return w;
+  }
+  return sp_poly_iter_subject(v);
+}
 static sp_RbVal sp_poly_iter_walk(sp_RbVal v) {
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_DIR && v.v.p)
     return sp_enum_walker_boxed(sp_dir_each_enumerator((sp_Dir *)v.v.p));
@@ -17917,6 +18038,7 @@ static void sp_poly_hash_pair_i(sp_RbVal h, sp_int i, sp_RbVal *k, sp_RbVal *v) 
    insertion index, not integer-key lookup, which sp_poly_arr_get_hash does
    (#2873). */
 static sp_RbVal sp_poly_iter_elem(sp_RbVal recv, sp_int i) {
+  if (sp_enum_is_walker(recv)) return sp_enum_walk_at(recv, i);
   if (recv.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(recv.cls_id)) {
     sp_RbVal k, v;
     sp_poly_hash_pair_i(recv, i, &k, &v);
@@ -23235,6 +23357,28 @@ static int sp_at_exit_run(int status) {
      C world down (a library's static destructors among them) */
   sp_fin_run_exit();
   return st;
+}
+/* Kernel#fork with a block: the block runs in the child, and the child ends
+   after it through the at_exit hooks, as CRuby's does (rb_f_fork yields
+   under a protect and calls ruby_stop): falling off the block's end exits 0,
+   an `exit` in it names the status, and an uncaught raise is printed and
+   exits 1, each as the program's own end would. The child starts with the
+   exception and jump stacks empty, as a hook does: the frames of the
+   parent's code around the call are not the child's to return into, so what
+   the block leaves unhandled ends the child by the program's own paths, and
+   a `break` or `return` out of it misses, a LocalJumpError. Both output
+   streams are flushed first, as CRuby flushes them before every fork, or
+   the child would write the parent's buffered lines again at its end. The
+   parent is handed the child's pid. */
+SP_COLD static sp_int sp_kernel_fork_blk(sp_Proc *h) {
+  sp_File_flush(sp_io_stdout()); sp_File_flush(sp_io_stderr());
+  int pid = sp_sched_fork();
+  if (pid != 0) return (sp_int)pid;
+  SP_GC_ROOT(h);
+  sp_exc_top = 0; sp_proc_ret_head = NULL; sp_brk_top = 0; sp_catch_top = 0;
+  sp_int args[16] = {0};   /* sp_proc_call's fixed slot convention */
+  sp_proc_call(h, 0, args);
+  exit(sp_at_exit_run(0));
 }
 /* lib/sp_exc.c's raise drains the hooks through this */
 #ifndef SPINEL_EXT_HOST

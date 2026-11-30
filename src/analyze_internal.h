@@ -86,7 +86,7 @@ const int *comp_parent_map(Compiler *c);
    per-list memo the walk keeps, freed once a pass is done with it. */
 typedef struct { int *pos; char *done; } DUPos;
 int *du_parent_map(const NodeTable *nt);
-int du_read_maybe_unset(const NodeTable *nt, const int *par, DUPos *dp, int rd, const char *nm);
+int du_read_maybe_unset(Compiler *c, const int *par, DUPos *dp, int rd, const char *nm);
 void du_memo_free(void);
 /* The edges an_value_dropped climbs: where a value is passed on to the
    statement or the block that holds it. */
@@ -258,6 +258,7 @@ int is_void_call(const char *name);
 /* The enclosing scope's own chain owns this receiverless call's name, so no
    Kernel arm may claim it (the codegen twin is bare_call_class_owned). */
 int an_bare_call_class_owned(Compiler *c, int id);
+int an_call_raises(Compiler *c, int id);     /* ...of those, a raise or fail (analyze_infer.c) */
 int an_call_diverges(Compiler *c, int id);   /* a bare raise / throw / exit that reaches Kernel's (analyze_infer.c) */
 /* Resolve a struct member from a literal key node: a SymbolNode names a
    member; an IntegerNode is a positional index. Returns the member index
@@ -307,6 +308,8 @@ int is_yield_or_blk_param_call(Compiler *c, int node);
 int ie_forwards_block_tail(Compiler *c, int node);
 /* 1 if the `return` is written in a lambda, which it leaves instead of the method. */
 int return_in_lambda(Compiler *c, int rid);
+/* 1 if a ReturnNode lies under `root`, other than under `skip` (-1: none); a def, class or module is a boundary. */
+int subtree_has_return(const NodeTable *nt, int root, int skip);
 /* 1 if scope `si` returns, other than at `guard_ret`, before it. */
 int return_before(Compiler *c, int si, int guard_ret);
 TyKind pinned_guard_unpin_ret(Compiler *c, int mi);
@@ -394,13 +397,6 @@ int pivs_enum_iter(const char *name, char *buf, size_t n);
 int subtree_has_side_effect(Compiler *c, int id);   /* codegen_util.c */
 int call_unused_block(Compiler *c, int id);   /* codegen_util.c */
 
-/* Shared cached local-write index (analyze_pass.c): bucket walk over
-   (scope, name) for "every write of local X in scope S" queries, instead of
-   a whole-table rescan per query. Callers must still confirm scope/name
-   (hash collisions) and node kind on each record. */
-int lw_shared_first(Compiler *c, const char *name, int scope);
-int lw_shared_node(int rec);
-int lw_shared_next(int rec);
 /* Nil narrowing (analyze.c): the facts for a round of the nullable marking,
    and the start of a type-inference round, whose facts are computed when
    first asked. */
@@ -896,6 +892,7 @@ const LowerRow *lower_row_nt(const NodeTable *nt, int id, int family);   /* the 
 int desugar_kernel_reopen(Compiler *c);
 int desugar_singleton_class_mixin(Compiler *c);
 int desugar_explicit_receiver_mixin(Compiler *c);
+int desugar_table_loop_const_sets(Compiler *c);
 int desugar_table_loop_defines(Compiler *c);
 int desugar_attr_const_splat(Compiler *c);
 int desugar_sclass_readers_through_class(Compiler *c);
@@ -908,6 +905,9 @@ int desugar_handle_reopen_self_recv(Compiler *c);
 int desugar_call_or_write_reopen(Compiler *c);
 int ct_method_defined(const NodeTable *nt, const char *meth);   /* the program defines `meth` anywhere (analyze_ct.c) */
 int ct_method_defined_for_class_values(const NodeTable *nt, const int *parent, const char *meth);   /* ...where a class or module value reaches it */
+int ct_loop_consts_given_elsewhere(const NodeTable *nt, const int *parent, int count, int loop,
+                                   const char *const *leaves, int n);   /* a const_set loop's names are given a value elsewhere (analyze_ct.c) */
+int ct_table_each_changed(const NodeTable *nt, const int *parent, int count, const char *cls, const char *meth);   /* the program changes cls#meth (analyze_ct.c) */
 int ct_in_walk_loop_block(const NodeTable *nt, const int *parent, int call);   /* a call in a loop the walk may run (analyze_ct.c) */
 
 /* ---- the lowering table (analyze_lower.c, #9898) ----

@@ -11639,6 +11639,16 @@ void emit_case_branch_value(Compiler *c, int stmts, TyKind rt, int cr, Buf *b) {
       emit_unbox_text(c, rt, boxed.p, &val);
       free(boxed.p);
     }
+    /* a byte-valued case reads a handle arm through its byte face, as
+       emit_ternary_arm reads one: a shared String, or an `a || b` whose value
+       is the handle of either side (logic_value_handle) though the chain is
+       typed bytes; assigned as it was, the handle sat in the bytes slot and
+       the C did not compile */
+    else if (rt == TY_STRING && (lt == TY_STRBUF || logic_value_handle(c, tail))) {
+      buf_puts(&val, g_one_held ? "SP_STR_BC(" : "SP_STR_B(");
+      emit_expr(c, tail, &val);
+      buf_puts(&val, ")");
+    }
     else emit_expr(c, tail, &val);
   }
   else buf_puts(&val, rt == TY_POLY ? "sp_box_nil()" : res_zero(c, rt, res_o));
@@ -19290,6 +19300,12 @@ static void emit_class_body_stmts(Compiler *c, int ci, int body, Buf *b, int ind
       if (nt_int(nt, stmts[k], "mixin_class_arg", 0) || nt_int(nt, stmts[k], "mixin_const_later", 0)) { emit_stmt_or_defer(c, stmts[k], b, indent); continue; }
       /* an alias_method of a method nothing answers: NameError where it runs */
       if (nt_str(nt, stmts[k], "alias_absent")) { emit_stmt_or_defer(c, stmts[k], b, indent); continue; }
+      /* a const_set on self the load stage left as written (the lowering
+         desugar_const_set_write stays off where the program may define a
+         const_set of its own) sets a constant the generated program has no
+         storage for: emitted as a statement, refused there (deferred at it
+         under --defer-refusals), not skipped as a declaration that set it */
+      if (cn && is_const_set_name(cn) && nt_ref(nt, stmts[k], "receiver") < 0) { emit_stmt_or_defer(c, stmts[k], b, indent); continue; }
       int executable = prog_stmt_call_executable(c, stmts[k], ci);
       /* A name nothing defines -- no method of any class or module in the
          program, no Module or Object method, no declaration the analysis

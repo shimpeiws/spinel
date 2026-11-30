@@ -2516,12 +2516,8 @@ static int hash_new_default_arg_compute(Compiler *c, int recv) {
     Scope *sc = comp_scope_of(c, recv);
     if (!sc) return -1;
     int found = -1;
-    for (int r = lw_shared_first(c, vn, (int)(sc - c->scopes)); r >= 0;
-         r = lw_shared_next(r)) {
-      int w = lw_shared_node(r);
+    for (int w = comp_lvw_first_valued(c, (int)(sc - c->scopes), vn); w >= 0; w = comp_lvw_next_valued(c, w, (int)(sc - c->scopes), vn)) {
       if (nt_kind(nt, w) != NK_LocalVariableWriteNode) continue;
-      const char *wn = nt_str(nt, w, "name");
-      if (!wn || !sp_streq(wn, vn) || comp_scope_of(c, w) != sc) continue;
       int val = nt_ref(nt, w, "value");
       int dn = val >= 0 ? hash_new_default_arg(c, val) : -1;
       if (dn < 0) return -1;                 /* a non-matching write: dynamic */
@@ -3266,11 +3262,8 @@ int hash_new_blockless(Compiler *c, int recv) {
     Scope *sc = vn ? comp_scope_of(c, recv) : NULL;
     if (!sc) return 0;
     int found = 0;
-    for (int r = lw_shared_first(c, vn, (int)(sc - c->scopes)); r >= 0; r = lw_shared_next(r)) {
-      int w = lw_shared_node(r);
+    for (int w = comp_lvw_first_valued(c, (int)(sc - c->scopes), vn); w >= 0; w = comp_lvw_next_valued(c, w, (int)(sc - c->scopes), vn)) {
       if (nt_kind(nt, w) != NK_LocalVariableWriteNode) continue;
-      const char *wn = nt_str(nt, w, "name");
-      if (!wn || !sp_streq(wn, vn) || comp_scope_of(c, w) != sc) continue;
       int val = nt_ref(nt, w, "value");
       if (val < 0 || !hash_new_blockless(c, val)) return 0;
       found = 1;
@@ -3380,6 +3373,27 @@ int return_in_lambda(Compiler *c, int rid) {
       const char *cn = nt_str(nt, par[n], "name");
       if (cn && is_lambda_constructor(cn) && nt_ref(nt, par[n], "receiver") < 0) return 1;
     }
+  }
+  return 0;
+}
+/* Does any node under `root`, other than the subtree rooted at `skip` (-1:
+   none), carry a ReturnNode? A def, class or module is a boundary, its
+   return leaves it; a block or a lambda is not. Used to reject a method with
+   more than one return shape, and a block body a `return` may decide. */
+int subtree_has_return(const NodeTable *nt, int root, int skip) {
+  if (root < 0 || root == skip) return 0;
+  NodeKind k = nt_kind(nt, root);
+  if (k == NK_ReturnNode) return 1;
+  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode) return 0;
+  int nr = nt_num_refs(nt, root);
+  for (int i = 0; i < nr; i++)
+    if (subtree_has_return(nt, nt_ref_at(nt, root, i), skip)) return 1;
+  int na = nt_num_arrs(nt, root);
+  for (int i = 0; i < na; i++) {
+    int n = 0;
+    const int *ids = nt_arr_at(nt, root, i, &n);
+    for (int j = 0; j < n; j++)
+      if (subtree_has_return(nt, ids[j], skip)) return 1;
   }
   return 0;
 }
@@ -5350,6 +5364,8 @@ int is_handler_proc_block(Compiler *c, int id) {
   const char *name = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver");
   if (!name) return 0;
+  /* the block of a bare `fork` runs in the child as the proc it is (sp_kernel_fork_blk) */
+  if (sp_streq(name, "fork") && recv < 0) return 1;
   if (sp_streq(name, "at_exit") || sp_streq(name, "trap")) {
     if (recv < 0) return 1;
     NodeKind hrk = nt_kind(nt, recv);
@@ -6432,16 +6448,7 @@ int scope_has_return(Compiler *c, int scope_idx) {
     c->scope_ret_sgen = sgen;
     c->scope_ret_built = 1;
   }
-  int ans = c->scope_ret_has[scope_idx] ? 1 : 0;
-  if (comp_cache_check_on()) {
-    int ref = scope_has_return_scan(c, scope_idx);
-    if (ans != ref) {
-      fprintf(stderr, "spinel-cache-check: scope_has_return mismatch for scope %d: cached=%d scan=%d\n",
-              scope_idx, ans, ref);
-      abort();
-    }
-  }
-  return ans;
+  return c->scope_ret_has[scope_idx] ? 1 : 0;
 }
 
 /* Resolve a block-bearing CallNode to an INLINE-ABLE yielding user method:

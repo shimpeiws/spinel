@@ -5508,22 +5508,6 @@ static int fi_fiber_stack_risk_scan(Compiler *c) {
   return 0;
 }
 
-static int fi_fiber_stack_risk_full_scan(Compiler *c) {
-  const NodeTable *nt = c->nt;
-  for (int i = 0; i < nt->count; i++) {
-    const char *ty = nt_type(nt, i);
-    NodeKind k = nt_kind(nt, i);
-    if (!ty) continue;
-    if (k == NK_ConstantReadNode) {
-      if (fi_is_fiber_const(key_name(c, i))) return 1;
-    }
-    else if (k == NK_CallNode) {
-      if (fi_is_enum_call(nt_str(nt, i, "name"))) return 1;
-    }
-  }
-  return 0;
-}
-
 /* True when the program can run user code on a fiber stack -- a Fiber, a green
    thread, or a generator Enumerator. SP_FIBER_STACK_SIZE is the ceiling only
    there; on the process stack the same frame has megabytes to sit in. */
@@ -5543,16 +5527,7 @@ int fi_fiber_stack_risk(Compiler *c) {
     c->fiber_risk_memo.shape = shape;
     c->fiber_risk_memo.has_lrec = has_lrec;
   }
-  int ans = c->fiber_risk_memo.ans == 2;
-  if (comp_cache_check_on()) {
-    int ref = fi_fiber_stack_risk_full_scan(c);
-    if (ans != ref) {
-      fprintf(stderr, "spinel-cache-check: fi_fiber_stack_risk mismatch: cached=%d scan=%d\n",
-              ans, ref);
-      abort();
-    }
-  }
-  return ans;
+  return c->fiber_risk_memo.ans == 2;
 }
 
 /* An estimate of the C frame a body contributes once it is absorbed into its
@@ -12037,18 +12012,27 @@ else if (orecv >= 0 && onm) {
       }
       free(ks);
       free(vs); }
-    buf_puts(pb, "    sp_int _sp_as_buf[16];\n");
+    /* an Array past 16 elements splats in full, as CRuby does: its slots go
+       to a GC buffer and its boxed elements past the channel to the call's
+       wide store, as sp_proc_call_spread_wide publishes a wide call */
+    buf_puts(pb, "    sp_int _sp_as_buf[16]; sp_int *_sp_as_wide = NULL; SP_GC_ROOT(_sp_as_wide);\n");
     buf_printf(pb, "    if (argc == 1%s%s && _sp_proc_poly_args[0].tag == SP_TAG_OBJ && sp_poly_is_array_kind(_sp_proc_poly_args[0].cls_id)) {\n",
                has_kwp ? " && !_sp_haskw" : "", as_gate ? " && _sp_kwpos != 3" : "");
     buf_puts(pb, "      sp_RbVal _sp_as_a = _sp_proc_poly_args[0];\n");
-    buf_puts(pb, "      sp_int _sp_as_n = sp_poly_length(_sp_as_a); if (_sp_as_n > 16) _sp_as_n = 16;\n");
+    buf_puts(pb, "      SP_GC_ROOT_RBVAL(_sp_as_a);\n");
+    buf_puts(pb, "      sp_int _sp_as_n = sp_poly_length(_sp_as_a); sp_int *_sp_as_s = _sp_as_buf;\n");
+    buf_puts(pb, "      if (_sp_as_n > 16) {\n"
+                 "        if ((size_t)_sp_as_n > SIZE_MAX / sizeof(sp_int)) { fprintf(stderr, \"spinel: out of memory\\n\"); abort(); }\n"
+                 "        _sp_as_wide = (sp_int *)sp_gc_alloc(sizeof(sp_int) * (size_t)_sp_as_n, NULL, NULL); _sp_as_s = _sp_as_wide;\n"
+                 "        sp_proc_wide_open(_sp_as_n);\n"
+                 "      }\n");
     buf_puts(pb, "      for (sp_int _i = 0; _i < _sp_as_n; _i++) {\n");
     buf_puts(pb, "        sp_RbVal _e = sp_poly_arr_get(_sp_as_a, _i);\n");
-    buf_puts(pb, "        _sp_proc_poly_args[_i] = _e;\n");
-    buf_puts(pb, "        _sp_as_buf[_i] = sp_rbval_is_string(_e) ? (sp_int)(uintptr_t)sp_poly_unbox_s(_e)\n"
+    buf_puts(pb, "        sp_proc_arg_set(_i, _e);\n");
+    buf_puts(pb, "        _sp_as_s[_i] = sp_rbval_is_string(_e) ? (sp_int)(uintptr_t)sp_poly_unbox_s(_e)\n"
                  "            : _e.tag == SP_TAG_OBJ ? (sp_int)(uintptr_t)_e.v.p : _e.v.i;\n");
     buf_puts(pb, "      }\n");
-    buf_puts(pb, "      args = _sp_as_buf; argc = _sp_as_n;\n");
+    buf_puts(pb, "      args = _sp_as_s; argc = _sp_as_n;\n");
     buf_puts(pb, "    }\n");
   }
   for (int k = 0; k < arity; k++) {
@@ -13102,6 +13086,12 @@ void arysub_box_id(Compiler *c, TyKind t, Buf *b) {
 }
 
 int program_has_arysub(Compiler *c) { return c->has_arysub; }
+/* a class of the program's is a blank slate (class X < BasicObject) */
+int program_has_blank_slate(Compiler *c) {
+  for (int k = 0; k < c->nclasses; k++)
+    if (class_is_blank_slate(c, k) && !comp_class_is_module(c, &c->classes[k])) return 1;
+  return 0;
+}
 /* The key a switch over the classes of the boxed object _t<tv> takes: its
    cls_id, a sentinel no class matches for anything but an object, and for
    an Array, Hash or String subclass instance, boxed as its builtin, the
@@ -15987,9 +15977,25 @@ static void emit_inspect_walk(Compiler *c, int any_anon, int any_obj, int any_oa
 /* The name of a program class by its id, which a class value is asked for too
    (the C extension bridge, pack, a poly value's class): written wherever a
    program class exists, among the object switches or, with none, alone. */
-static void emit_obj_cls_name_rt(Buf *b) {
+static void emit_obj_cls_name_rt(Compiler *c, Buf *b) {
   buf_puts(b, "static const char *sp_obj_cls_name_rt(int cls_id) {\n"
               "  sp_Class _c = {cls_id}; return sp_class_to_s(_c);\n}\n");
+  /* the blank slates (class X < BasicObject) and the universal names each
+     answers through its own chain: a boxed respond_to? (a defined?)
+     answers Object's universal names for any other object (#12789) */
+  if (!program_has_blank_slate(c)) return;
+  buf_puts(b, "static int sp_blank_slate_rt(int cls_id, const char *m) {\n  switch (cls_id) {\n");
+  for (int k = 0; k < c->nclasses; k++) {
+    if (!class_is_blank_slate(c, k) || comp_class_is_module(c, &c->classes[k])) continue;
+    buf_printf(b, "  case %d: return !sp_str_in_list(m, (const char *const[]){ ", k);
+    for (int u = 0; respond_universal_all[u]; u++)
+      if (call_target(c, -1, k, respond_universal_all[u], 0, NULL) >= 0 ||
+          call_attr_target(c, -1, k, respond_universal_all[u], CT_ATTR, NULL)) {
+        buf_puts(b, "\""); emit_c_escaped(b, respond_universal_all[u]); buf_puts(b, "\", ");
+      }
+    buf_puts(b, "NULL });\n");
+  }
+  buf_puts(b, "  }\n  return 0;\n}\n");
 }
 /* A #to_s or #inspect that yields has no function of its own, only its
    proc-form clone: its arm calls that with no block, and renders the box it
@@ -16167,7 +16173,7 @@ static void emit_obj_inspect_dispatch(Compiler *c, Buf *b) {
                    "static const char *sp_obj_to_path_sw(int cls_id, void *p)",
                    TY_STRING, "return NULL;");
   if (c->uses_kconv || c->uses_kw_to_hash || c->uses_blk_conv) emit_kconv_bridge(c, b);
-  emit_obj_cls_name_rt(b);
+  emit_obj_cls_name_rt(c, b);
   /* the switch is built aside: the walk's table, built with it, comes first */
   Buf sw; memset(&sw, 0, sizeof sw);
   Buf irows; memset(&irows, 0, sizeof irows);
@@ -20131,6 +20137,7 @@ void emit_regex_section(Compiler *c, Buf *b) {
     if (c->uses_kconv || c->uses_kw_to_hash || c->uses_blk_conv) buf_puts(b, "  sp_obj_conv_fn = sp_obj_conv_sw;\n");
   }
   if (c->nclasses > 0) buf_puts(b, "  sp_obj_cls_name_fn = sp_obj_cls_name_rt;\n");
+  if (c->nclasses > 0 && program_has_blank_slate(c)) buf_puts(b, "  sp_blank_slate_fn = sp_blank_slate_rt;\n");   /* #12789 */
   if (program_has_arysub(c)) buf_puts(b, "  sp_bsub_cls_fn = sp_bsub_cls_of;\n");   /* #7449 */
   if (g_needs_class_machinery && comp_reopens_cv_builtin(c)) buf_puts(b, "  sp_cls_reopen_fn = sp_cls_reopen;\n");
   if (g_needs_class_machinery && program_has_masquerade(c))
@@ -25452,7 +25459,7 @@ static void emit_obj_dispatchers(Compiler *c, Buf *body) {
   /* with the switches it is written among them; a program class that has no
      switch still has a name */
   if (g_emit_obj_dispatch) emit_obj_inspect_dispatch(c, body);
-  else if (c->nclasses > 0) emit_obj_cls_name_rt(body);
+  else if (c->nclasses > 0) emit_obj_cls_name_rt(c, body);
   emit_obj_to_hash_dispatch(c, body);
   emit_obj_to_json_dispatch(c, body);
   emit_obj_to_h_dispatch(c, body);
@@ -25961,6 +25968,7 @@ char *codegen_program(const NodeTable *nt) {
       buf_puts(&b, "static int sp_obj_conv_sw(int cls_id, void *p, int which, sp_RbVal *out) SP_COLD SP_NOINLINE;\n");
   }
   if (c->nclasses > 0) buf_puts(&b, "static const char *sp_obj_cls_name_rt(int cls_id) SP_COLD SP_NOINLINE;\n");
+  if (c->nclasses > 0 && program_has_blank_slate(c)) buf_puts(&b, "static int sp_blank_slate_rt(int cls_id, const char *m) SP_COLD SP_NOINLINE;\n");
 
   /* method prototypes (scope 0 is top-level) */
   /* A proc form is named only by a poly dispatch, which is emitted later, so
@@ -26190,7 +26198,7 @@ char *codegen_program(const NodeTable *nt) {
   g_has_user_init_copy = 0;
   for (int id = 0, r, dc; id < c->nt->count && !g_has_user_init_copy; id++) {
     const char *dn = nt_kind(c->nt, id) == NK_CallNode ? nt_str(c->nt, id, "name") : NULL;
-    if (dn && (is_copy_alias(dn)) &&
+    if (dn && is_object_copy(dn) &&
         (r = nt_ref(c->nt, id, "receiver")) >= 0 && repr_of(c, r).kind == RK_BOXED)
       for (int k = 0; k < c->nclasses && !g_has_user_init_copy; k++)
         if (user_init_copy_scope(c, k, &dc) >= 0) g_has_user_init_copy = 1;

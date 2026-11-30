@@ -612,15 +612,6 @@ void comp_grow_node_arrays(Compiler *c) {
   c->node_cap = n;
 }
 
-int comp_cache_check_on(void) {
-  static int on = -1;
-  if (on < 0) {
-    const char *e = getenv("SPINEL_CACHE_CHECK");
-    on = (e && e[0] && !sp_streq(e, "0")) ? 1 : 0;
-  }
-  return on;
-}
-
 void comp_free(Compiler *c) {
   if (!c) return;
   mtab_report(c);   /* (--method-table-check: the end of the program) */
@@ -672,7 +663,7 @@ void comp_free(Compiler *c) {
   c->hash_default_arg_memo = NULL;
   free(c->blk_body_map);
   for (int i = 0; i < c->npres; i++) free(c->pres_names[i]);
-  free(c->pres_names); free(c->pres_flags); free(c->pres_obs); free(c->pres_memo); free(c->pres_rank);
+  free(c->pres_names); free(c->pres_flags); free(c->pres_dyn); free(c->pres_obs); free(c->pres_memo); free(c->pres_rank);
   c->pres_obs = NULL; c->pres_obs_n = 0; c->pres_memo = NULL; c->pres_memo_n = 0;
   c->pres_rank = NULL; c->pres_rank_n = 0;
   for (int i = 0; i < c->pres_ord_n; i++) free(c->pres_ord[i]);
@@ -709,6 +700,7 @@ void comp_free(Compiler *c) {
   for (int i = 0; i < c->ndef_asked; i++) free(c->def_asked[i]);
   free(c->def_asked); c->def_asked = NULL; c->ndef_asked = c->cdef_asked = 0;
   c->pres_names = NULL; c->pres_flags = NULL; c->npres = c->cpres = 0;
+  c->pres_dyn = NULL; c->npres_dyn = c->cpres_dyn = 0;
   free(c->nil_fact);
   free(c->nil_elem_fact);
   free(c->scope_may_raise);
@@ -5382,21 +5374,48 @@ static void lvws_build(Compiler *c) {
   }
   c->lvws_version = c->nt->version;
   c->lvws_stamp = nt_stamp(c->nt);
+  c->lvws_rewrites = c->nscope_rewrites;
   c->lvws_built = 1;
 }
 int comp_lvw_first_sc(Compiler *c, int scope_idx, const char *name) {
   /* (as comp_lvw_first) */
-  if (c->lvws_built && c->lvws_version != c->nt->version && nt_stamp_holds(c->nt, c->lvws_stamp, 1)) {
+  if (c->lvws_built && c->lvws_version != c->nt->version && c->lvws_rewrites == c->nscope_rewrites &&
+      nt_stamp_holds(c->nt, c->lvws_stamp, 1)) {
     c->lvws_version = c->nt->version;
     c->lvws_stamp = nt_stamp(c->nt);
   }
-  if (!c->lvws_built || c->lvws_version != c->nt->version) lvws_build(c);
+  if (!c->lvws_built || c->lvws_version != c->nt->version || c->lvws_rewrites != c->nscope_rewrites) lvws_build(c);
   if (!c->lvws_built) return -1;
   unsigned b = (sp_strhash(name) ^ ((unsigned)scope_idx * 2654435761u)) & (unsigned)(c->lvws_nbuckets - 1);
   return c->lvws_head[b];
 }
 int comp_lvw_next_sc(const Compiler *c, int w) {
   return (w >= 0 && w < c->lvws_count) ? c->lvws_next[w] : -1;
+}
+/* The writes of `name` in scope `scope_idx` that carry a value: the plain,
+   `||=`, `&&=` and operator writes, one iterator over comp_lvw_first_sc's
+   chain. A LocalVariableTargetNode is no such write: it binds a name without
+   a value of its own (a multiple assignment's target, a `for` index, a
+   `rescue =>`, a pattern capture), and the callers return, refuse or widen
+   on the value a write holds. The chain also holds the other names of the
+   bucket and the writes the scope table homes elsewhere; those are skipped
+   here. */
+static int lvw_valued_from(Compiler *c, int w, int scope_idx, const char *name) {
+  if (scope_idx < 0 || scope_idx >= c->nscopes) return -1;
+  for (; w >= 0; w = comp_lvw_next_sc(c, w)) {
+    NodeKind k = nt_kind(c->nt, w);
+    if (!comp_is_local_write(k) || k == NK_LocalVariableTargetNode) continue;
+    const char *wn = nt_str(c->nt, w, "name");
+    if (!wn || !sp_streq(wn, name)) continue;
+    if (comp_scope_of(c, w) == &c->scopes[scope_idx]) return w;
+  }
+  return -1;
+}
+int comp_lvw_first_valued(Compiler *c, int scope_idx, const char *name) {
+  return lvw_valued_from(c, comp_lvw_first_sc(c, scope_idx, name), scope_idx, name);
+}
+int comp_lvw_next_valued(Compiler *c, int w, int scope_idx, const char *name) {
+  return lvw_valued_from(c, comp_lvw_next_sc(c, w), scope_idx, name);
 }
 /* Does scope scope_idx write the local `name`? A non-empty chain alone
    does not say: the other names in it are hash collisions. */

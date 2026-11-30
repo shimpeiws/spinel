@@ -1656,6 +1656,7 @@ typedef struct {
   int lvws_nbuckets, lvws_count;
   unsigned lvws_version;
   NtStamp lvws_stamp;
+  unsigned lvws_rewrites;   /* (nscope_rewrites when it was built) */
   int lvws_built;
 
   /* the class untraced singleton definitions land on (sg_parked_class), plus
@@ -1982,7 +1983,8 @@ typedef struct {
      emitter marks reaches one (`for @x in`, `rescue => @x`, a writer reached
      by its name); PRES_REMOVED, the program
      removes one. pres_any: an instance_variable_set of a computed name
-     reaches every name. pres_seen: a read of presence reaches some class
+     reaches every name; pres_dyn lists those calls (npres_dyn of them), for
+     the classes each one's receiver can be (ivs_unmarked_write). pres_seen: a read of presence reaches some class
      (an_presence_class). pres_obs: per method scope, whether the code of
      its body may see the object's ivars (ivs_body_may_observe; the answer
      does not depend on the ivar asked about), sized pres_obs_n. */
@@ -1990,6 +1992,8 @@ typedef struct {
   unsigned char *pres_flags;
   int npres, cpres;
   int pres_any;
+  int *pres_dyn;
+  int npres_dyn, cpres_dyn;
   int pres_seen;
   unsigned char *pres_obs;
   int pres_obs_n;
@@ -2147,6 +2151,7 @@ typedef struct {
      dropped with ver_memo */
   struct GuardMemo { int *at, nat, *to, nto, cto; } guard_memo, pos_memo, posv_memo, pnext_memo;   /* (call_plan.c: a late layer's runs, pos_runs_front; its versions, pos_versions; the position behind it, pos_next; each dropped when the scope index's generation, a scope's shape edit, a class's shape or mixin record, or the copies made, posv_ns, change (posv_key), and the first and last when the entries are made) */
   unsigned scope_edit_gen;   /* (bumped by comp_touch_scope_shape: a scope's shape moved) */
+  unsigned nscope_rewrites;  /* (bumped when a pass re-homes nodes already in the table: nscope changes, the node version does not) */
   struct PosKey { unsigned index, edit, shape, mixin, table; int nclasses; } posv_key;   /* (what the position memos were filled at, pos_memos_sync) */
   int posv_ns;
   struct LrbMemo { unsigned long long *key; unsigned char *val; int n, cap; } lrb_memo;   /* (call_plan.c, pos_ran_before) */
@@ -2213,9 +2218,6 @@ enum { IE_RB_IN = 1, IE_RB_OWN = 2, IE_RB_ROOT = 4, IE_RB_FWD = 8 };
 AutoloadRegistration *comp_autoloads(const Compiler *c, int node, int *count);
 Compiler *comp_new(const NodeTable *nt);
 void comp_free(Compiler *c);
-/* True when SPINEL_CACHE_CHECK is set and non-zero (verifies cached whole-
-   program predicates against their uncached scans). */
-int comp_cache_check_on(void);
 /* the dynamic send's candidate memo and literal set (Compiler.dsn), dropped (analyze_desugar.c) */
 void dsn_free(Compiler *c);
 void ic_free(Compiler *c);   /* implicit_calls.c */
@@ -2262,6 +2264,9 @@ Scope *comp_scope_of(Compiler *c, int node_id);        /* owning scope */
    keyed on name alone and revalidated against nt->version, so the scope of
    each write is still read fresh at every visit. */
 int comp_is_local_write(NodeKind k);
+/* the writes of `name` in the scope that carry a value */
+int comp_lvw_first_valued(Compiler *c, int scope_idx, const char *name);
+int comp_lvw_next_valued(Compiler *c, int w, int scope_idx, const char *name);
 /* Can the subtree at id write ivar `iv` of class cls's object: a write of
    it, a self call whose method may, or anything else that runs code
    (codegen_util.c) */

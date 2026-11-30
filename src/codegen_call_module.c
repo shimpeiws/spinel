@@ -1387,6 +1387,14 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
       return 1;
     }
   }
+  /* Encoding.compatible?(a, b): the encoding their concatenation would take,
+     or nil (sp_encoding_compatible) */
+  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode && argc == 2 &&
+      sp_streq(name, "compatible?") && nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding") &&
+      !nt_argv_has_splat(nt, argv, argc)) {
+    buf_puts(b, "sp_encoding_compatible("); emit_boxed(c, argv[0], b); buf_puts(b, ", "); emit_boxed(c, argv[1], b); buf_puts(b, ")");
+    return 1;
+  }
   if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode && argc == 0 &&
       sp_streq(name, "list") && nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding")) {
     buf_puts(b, "sp_encoding_list()");
@@ -1782,11 +1790,15 @@ else {
     }
     if (sp_streq(name, "ldexp") && argc == 2) {
       /* a Bignum exponent overflows a C long -> RangeError (CRuby), not a
-         pointer-to-int cast that silently truncates to Infinity (#2616) */
+         pointer-to-int cast that silently truncates to Infinity (#2616);
+         one whose value fits (`z.bit_length - 100` under promote, a Bignum
+         by its type) is that value */
       if (repr_of(c, argv[1]).big) {
-        buf_puts(b, "((void)("); emit_math_arg(c, argv[0], b); buf_puts(b, "), (void)(");
-        emit_expr_for_effect(c, argv[1], b);
-        buf_puts(b, "), (sp_raise_cls(\"RangeError\", \"bignum too big to convert into `long'\"), 0.0))");
+        buf_puts(b, "({ sp_float _sp_lx = "); emit_math_arg(c, argv[0], b);
+        buf_puts(b, "; sp_Bigint *_sp_le = "); emit_expr(c, argv[1], b);
+        buf_puts(b, "; if (!sp_bigint_fits_int(_sp_le)) sp_raise_cls(\"RangeError\", \"bignum too big to convert into `long'\");"
+                    " int64_t _sp_li = sp_bigint_to_int(_sp_le);"
+                    " ldexp(_sp_lx, _sp_li > 2147483647 ? 2147483647 : _sp_li < -2147483647 ? -2147483647 : (int)_sp_li); })");
         return 1;
       }
       buf_puts(b, "ldexp(");
@@ -2689,7 +2701,7 @@ int emit_call_enum_random_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       return 1;
     }
     /* dup / clone copy the generator: the same state, a distinct object */
-    if ((is_copy_alias(name)) && argc == 0) {
+    if (is_object_copy(name) && argc == 0) {
       if (sp_streq(name, "clone")) {
         /* clone keeps a frozen receiver's frozen bit; dup does not */
         int ro = ++g_tmp, rd = ++g_tmp;

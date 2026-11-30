@@ -23492,7 +23492,8 @@ static int emit_bivar_copy_wrap(Compiler *c, int id, Buf *b) {
     ret = rt;
     dboxed = 0;
   }
-  emit_ctype(c, ret, b); buf_printf(b, " %s = %s", dn, call.p ? call.p : "");
+  /* (a String copy the site keeps as its handle: the copy arm answers bytes) */
+  emit_ctype(c, ret, b); buf_printf(b, ret == TY_STRBUF ? " %s = SP_STR_HDL(%s)" : " %s = %s", dn, call.p ? call.p : "");
   free(pre.p); free(guard.p); free(call.p);
   buf_printf(b, dboxed ? "; SP_GC_ROOT_RBVAL(%s); " : "; SP_GC_ROOT(%s); ", dn);
   if (boxed_copy == 2 && !is_object_copy(nm))
@@ -26462,6 +26463,37 @@ int emit_unresolved_call(Compiler *c, int id, Buf *b) {
       view_pop(c, vw);
       view_unbind(g_n_argov - 1);
       return 1;
+    }
+    {
+      /* the same with a literal block, hoisted to a proc: an Enumerable walk
+         with a block on a receiver only the run time knows that nothing
+         above claimed (`h = Hash.new(0); h.min_by { |k, v| v }`, a Hash no
+         store typed) was this site's NoMethodError (#12772). It comes
+         after the Hash face's re-dispatch above, which takes the names a
+         Hash answers itself. */
+      const char *fpn = nt_str(nt, id, "name");
+      const char *fpop = fpn ? poly_enum_op_for(fpn) : NULL;
+      int flb = nt_ref(nt, id, "block");
+      /* (no argument, which the walk would drop, and no `&.`, whose guard
+         re-enters the call) */
+      if (fpop && recv >= 0 && grt == TY_POLY && flb >= 0 && nt_kind(nt, flb) == NK_BlockNode && argc == 0 &&
+          !nt_safe_nav(nt, id)) {
+        int fbt = hoist_call_block_proc(c, id);
+        if (fbt >= 0) {
+          Buf fpr; memset(&fpr, 0, sizeof fpr); emit_boxed(c, recv, &fpr);
+          Buf fcall; memset(&fcall, 0, sizeof fcall);
+          buf_puts(&fcall, "({ ");
+          emit_poly_iter_recv_reject(c, id, fpn, &fpr, &fcall, 0);
+          buf_printf(&fcall, "sp_poly_enum_proc(%s, %s, _t%d); })", fpr.p ? fpr.p : "sp_box_nil()", fpop, fbt);
+          free(fpr.p);
+          Repr fretr = repr_of(c, id);
+          TyKind fret = fretr.as_ty;
+          if (fretr.kind == RK_BOXED || fret == TY_UNKNOWN) buf_puts(b, fcall.p);
+          else emit_unbox_text(c, fret, fcall.p, b);
+          free(fcall.p);
+          return 1;
+        }
+      }
     }
     /* Every builtin container and scalar has a closed method table, so an
        unresolved call on one is a real NoMethodError rather than a typo worth
@@ -36378,6 +36410,18 @@ int respond_to_static_answer(Compiler *c, int id, int recv, TyKind rt, const cha
   if (!resolved && recv >= 0 && builtin_reopen_vis_class(c, -1, rt, qm) >= 0) {
     if (!foldable) return -1;
     resolved = 1; yes = include_all;
+  }
+  /* a boxed receiver that may hold a blank slate's object (class X <
+     BasicObject) lacking the name: Object's universal names are not its,
+     so the run time answers (sp_poly_responds_builtin, which asks the
+     generated sp_blank_slate_rt). `defined?(b.freeze)` where b may be such
+     an object or a Hash answered "method" for the object (#12789). */
+  if (!resolved && (rt == TY_POLY || rt == TY_UNKNOWN) && !basicobject_own_method(qm) && program_has_blank_slate(c)) {
+    int in_uni = 0;
+    for (int u = 0; uni[u] && !in_uni; u++) in_uni = sp_streq(qm, uni[u]);
+    for (int k = 0; in_uni && k < c->nclasses; k++)
+      if (class_is_blank_slate(c, k) && !comp_class_is_module(c, &c->classes[k]) &&
+          call_target(c, -1, k, qm, 0, NULL) < 0 && !call_attr_target(c, -1, k, qm, CT_ATTR, NULL)) return -1;
   }
   for (int u = 0; !resolved && uni[u]; u++) if (sp_streq(qm, uni[u])) { yes = resolved = 1; break; }
   /* an Array (Hash) subclass instance answers Array's (Hash's) names (#7449) */

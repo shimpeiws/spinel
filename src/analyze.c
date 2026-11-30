@@ -13707,6 +13707,84 @@ static int sym_to_proc_bind_recv(Compiler *c, int id, int ex) {
   return 1;
 }
 
+/* `expr.to_proc` over a value only the run time knows (a Symbol read out of an
+   Array or a Hash): `(__svq_N = expr; __svq_N.is_a?(Symbol) ?
+   lambda { |r, *a| r.public_send(__svq_N, *a) } : __svq_N.to_proc)`, the
+   Symbol's lambda as a Symbol local's, and the receiver's own to_proc (a
+   Proc, a Method) for anything else. The boxed dispatch had arms for a Proc
+   and a Method alone and raised NoMethodError for the Symbol (#12823). */
+static void proc_param_syms_intern(Compiler *c, int id);
+static int psb_may_be_symbol(Compiler *c, int node);
+static void sv_block_local(NodeTable *nt, const int *parent, int id, const char *vn);
+static int sym_to_proc_poly_split(Compiler *c, int id, int ex, int **parentp) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  NodeKind ek = nt_kind(nt, ex);
+  /* (an arm of a send by a run-time name is that send's: dyn_send_arms) */
+  if (ek == NK_SymbolNode || nt_safe_nav(nt, id) || nt_int(nt, id, "stp_poly_else", 0) ||
+      nt_int(nt, id, "dyn_arm", 0) || infer_type(c, ex) != TY_POLY) return 0;
+  NT_FOREACH_KIND(nt, NK_BlockArgumentNode, ba)
+    if (nt_ref(nt, ba, "expression") == id) return 0;   /* (`&expr.to_proc`: the block argument's) */
+  /* (only a value a Symbol can reach: a Yielder's or a Method's to_proc is
+     its own, and a send of no name the program knows is refused) */
+  if (!psb_may_be_symbol(c, ex)) return 0;
+  Scope *sc = comp_scope_of(c, id);
+  if (!sc) return 0;
+  char vn[48];
+  snprintf(vn, sizeof vn, "__svq_%s", comp_node_tag(c, id));
+  long long line = nt_int(nt, id, "node_line", 0), file = nt_int(nt, id, "node_file", 0);
+  int base = nt->count;
+  int rds[4];
+  for (int k = 0; k < 4; k++) {
+    rds[k] = nt_new_node(nt, "LocalVariableReadNode");
+    if (rds[k] < 0) return 0;
+    nt_node_set_str(nt, rds[k], "name", vn);
+  }
+  int w = nt_new_node(nt, "LocalVariableWriteNode");
+  int lam = nt_new_node(nt, "CallNode");
+  if (w < 0 || lam < 0) return 0;
+  nt_node_set_str(nt, w, "name", vn);
+  nt_node_set_ref(nt, w, "value", ex);
+  nt_node_set_str(nt, lam, "name", "to_proc");
+  nt_node_set_ref(nt, lam, "receiver", rds[0]);
+  if (line) nt_node_set_int(nt, lam, "node_line", line);
+  comp_grow_node_arrays(c);
+  for (int j = base; j < nt->count; j++) c->nscope[j] = c->nscope[id];
+  sym_proc_lambda(c, lam, "public_send", rds[1]);
+  int tp = te_call(nt, rds[2], "to_proc", -1, -1);
+  nt_node_set_int(nt, tp, "stp_poly_else", 1);
+  int els = nt_new_node(nt, "ElseNode");
+  nt_node_set_ref(nt, els, "statements", te_stmts1(nt, tp));
+  int ifn = nt_new_node(nt, "IfNode");
+  nt_node_set_ref(nt, ifn, "predicate", te_call(nt, rds[3], "is_a?", te_args1(nt, te_const(nt, "Symbol")), -1));
+  nt_node_set_ref(nt, ifn, "statements", te_stmts1(nt, lam));
+  nt_node_set_ref(nt, ifn, "subsequent", els);
+  int body = nt_new_node(nt, "StatementsNode");
+  int stm[2] = { w, ifn };
+  nt_node_set_arr(nt, body, "body", stm, 2);
+  nt_node_reset(nt, id, "ParenthesesNode");
+  nt_node_set_ref(nt, id, "body", body);
+  if (line) nt_node_set_int(nt, id, "node_line", line);
+  if (file) nt_node_set_int(nt, id, "node_file", file);
+  for (int j = base; line && j < nt->count; j++)
+    if (nt_int(nt, j, "node_line", 0) == 0) nt_node_set_int(nt, j, "node_line", line);
+  comp_grow_node_arrays(c);
+  for (int j = base; j < nt->count; j++) c->nscope[j] = c->nscope[id];
+  /* the lambda's parameters, as the Symbol local's lambda has them */
+  char pa[64], pr[64];
+  snprintf(pa, sizeof pa, "__svp_a_%s", comp_node_tag(c, lam));
+  snprintf(pr, sizeof pr, "__svp_r_%s", comp_node_tag(c, lam));
+  LocalVar *la = scope_local_intern(sc, pa); if (la) la->is_block_param = 1;
+  LocalVar *lr = scope_local_intern(sc, pr); if (lr) lr->is_block_param = 1;
+  proc_param_syms_intern(c, lam);
+  scope_local_intern(sc, vn);
+  /* (fresh in each run of an enclosing block, as the Symbol local's is: two
+     procs made in one walk keep their own Symbols) */
+  if (*parentp) free(*parentp);
+  *parentp = an_parent_map(nt);
+  if (*parentp) sv_block_local(nt, *parentp, id, vn);
+  return 1;
+}
+
 /* Make `vn` a local of the innermost block or lambda node `id` is in, as the
    parser lists a block's own locals: a block-local is fresh in each run of
    its block, so a proc made in one iteration keeps that iteration's value,
@@ -13806,6 +13884,7 @@ static int desugar_symbol_var_block_arg(Compiler *c) {
     int ex = -1;
     if (is_toproc) {
       if (nt_int(nt, id, "stp_detached", 0)) continue;   /* handed to its block argument, below */
+      if (nt_int(nt, id, "stp_poly_else", 0)) continue;   /* the non-Symbol arm of sym_to_proc_poly_split */
       ex = nt_ref(nt, id, "receiver");
       if (nt_ref(nt, id, "block") >= 0 || nt_ref(nt, id, "arguments") >= 0) continue;
     }
@@ -13816,6 +13895,7 @@ static int desugar_symbol_var_block_arg(Compiler *c) {
     }
     if (ex < 0 || !nt_type(nt, ex)) continue;
     if (is_toproc && sym_to_proc_bind_recv(c, id, ex)) { changed = 1; continue; }
+    if (is_toproc && sym_to_proc_poly_split(c, id, ex, &parent)) { changed = 1; continue; }
     /* (a literal's lambda is its own lowering's, made before this pass:
        desugar_sym_to_proc_lambda_at) */
     if (nt_kind(nt, ex) != NK_LocalVariableReadNode) continue;
@@ -17103,7 +17183,7 @@ static int te_tail_is_value(const TeCtx *x, int n);
    the iterator (every shape: if, unless, case, case/in, begin, the rescue
    modifier, `||` and `&&`, parentheses and a `return`'s value); a `return`
    that hands out several values is judged by its first. A return before the
-   tail is not a value position: te_guard_value reads those. */
+   tail is not a value position: te_block_return_value scans those. */
 static int te_value_leaf(const TeCtx *x, int n) {
   const NodeTable *nt = x->c->nt;
   switch (nt_kind(nt, n)) {
@@ -17144,64 +17224,9 @@ static int te_tail_leaf(const VpLeaf *leaf, void *ud) {
   }
   return leaf->kind == VPK_EXPR && te_value_leaf(x, leaf->node);
 }
-/* A `return v`, `if` or `unless` among the statements before the last of a
-   list answers a value too (the guard `return @cache if @cache`), and so
-   does a return inside a case, a case/in or a begin among them. The lists
-   read are those the tail reaches: through if, unless, parentheses, the
-   clauses of a case or a case/in and its else, the body, the rescue
-   clauses and the else of a begin, and a `return`'s value. A return in a
-   block is not read. */
-static int te_guard_value(const TeCtx *x, int n) {
-  const NodeTable *nt = x->c->nt;
-  for (;;) {
-    switch (nt_kind(nt, n)) {
-      case NK_StatementsNode: {
-        int bn = 0; const int *bb = nt_arr(nt, n, "body", &bn);
-        if (bn <= 0) return 0;
-        for (int i = 0; i < bn - 1; i++) {
-          NodeKind k = nt_kind(nt, bb[i]);
-          if (k == NK_ReturnNode || k == NK_IfNode || k == NK_UnlessNode) {
-            if (te_tail_is_value(x, bb[i])) return 1;
-          }
-          else if ((k == NK_CaseNode || k == NK_CaseMatchNode || k == NK_BeginNode) &&
-                   te_guard_value(x, bb[i]))
-            return 1;
-        }
-        n = bb[bn - 1];
-        continue;
-      }
-      case NK_IfNode: case NK_UnlessNode:
-        if (te_guard_value(x, nt_ref(nt, n, "statements"))) return 1;
-        n = nt_ref(nt, n, nt_kind(nt, n) == NK_IfNode ? "subsequent" : "else_clause");
-        continue;
-      case NK_CaseNode: case NK_CaseMatchNode: {
-        int cn = 0; const int *cv = nt_arr(nt, n, "conditions", &cn);
-        for (int i = 0; i < cn; i++)
-          if (te_guard_value(x, nt_ref(nt, cv[i], "statements"))) return 1;
-        n = nt_ref(nt, n, "else_clause");
-        continue;
-      }
-      case NK_BeginNode:
-        if (te_guard_value(x, nt_ref(nt, n, "statements"))) return 1;
-        for (int r = nt_ref(nt, n, "rescue_clause"); r >= 0; r = nt_ref(nt, r, "subsequent"))
-          if (te_guard_value(x, nt_ref(nt, r, "statements"))) return 1;
-        n = nt_ref(nt, n, "else_clause");
-        continue;
-      case NK_ElseNode: n = nt_ref(nt, n, "statements"); continue;
-      case NK_ParenthesesNode: n = nt_ref(nt, n, "body"); continue;
-      case NK_ReturnNode: {
-        int a = nt_ref(nt, n, "arguments");
-        int ac = 0; const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &ac) : NULL;
-        return ac > 0 && te_tail_is_value(x, av[0]);
-      }
-      default: return 0;
-    }
-  }
-}
 static int te_tail_is_value(const TeCtx *x, int n) {
   if (n < 0) return 0;
-  return for_each_value_position(x->c->nt, n, VP_FOLLOW_RETURN | VP_AND_LEFT | VPS_ALL, te_tail_leaf, (void *)x) ||
-         te_guard_value(x, n);
+  return for_each_value_position(x->c->nt, n, VP_FOLLOW_RETURN | VP_AND_LEFT | VPS_ALL, te_tail_leaf, (void *)x);
 }
 
 /* Is `call` the value of a `return` guarded by block_given? alone at the top
@@ -17327,10 +17352,12 @@ static int desugar_scan_enum_consumer(Compiler *c, int te) {
   return 1;
 }
 
-/* A `return v` written inside a block of the method (`@a.each { |x| return x
-   if yield(x) > 1 }`) leaves the method with a value, which neither the tail
-   nor the statements before it show (te_guard_value reads no block): the
-   block form answers it as much as a value tail does. */
+/* A `return v` anywhere in the method's own scope but the tail -- a guard
+   before the last statement (`return @cache if @cache`), one in a block
+   (`@a.each { |x| return x if yield(x) > 1 }`) -- leaves the method with a
+   value the tail does not show: the block form answers it as much as a value
+   tail does. Every return of the scope is judged by its first value, so a
+   guard that only writes (`@count = 0 if @reset`) is no value. */
 static int te_block_return_value(const TeCtx *x, int si) {
   Compiler *c = x->c;
   const NodeTable *nt = c->nt;
@@ -18320,40 +18347,6 @@ static void widen_ivars_read_into_poly(Compiler *c) {
     if (ivi < 0) continue;
     TyKind ivt = c->classes[rcls].ivar_types[ivi];
     if (!ty_is_array(ivt) || ivt == TY_POLY_ARRAY) continue;
-    ivar_set_type(&c->classes[rcls], ivi, TY_POLY_ARRAY);
-  }
-  /* And the shape with no local at all: a push straight through the reader,
-     `self.errors << "blank"` over `@errors = []`. The empty literal defaults
-     to an int array, so the String met sp_IntArray_push and the C compiler
-     refused it -- the same lock seen from the side where no conversion
-     exists to insert. Widen when the ivar's element type cannot hold what is
-     pushed; an int array pushed an int stays an int array. */
-  NT_FOREACH_KIND(nt, NK_CallNode, id) {
-    const char *nm = nt_str(nt, id, "name");
-    if (!nm || (!sp_streq(nm, "<<") && !sp_streq(nm, "push"))) continue;
-    int recv = nt_ref(nt, id, "receiver");
-    if (recv < 0 || nt_kind(nt, recv) != NK_CallNode) continue;
-    { int ca = nt_ref(nt, recv, "arguments");
-      int an = 0; if (ca >= 0) nt_arr(nt, ca, "arguments", &an);
-      if (an > 0 || nt_ref(nt, recv, "block") >= 0) continue; }
-    int rr = nt_ref(nt, recv, "receiver");
-    if (rr < 0) continue;
-    TyKind rt = infer_type(c, rr);
-    if (!ty_is_object(rt)) continue;
-    int rcls = ty_object_class(rt);
-    const char *rn = nt_str(nt, recv, "name");
-    const char *ivn = rn ? an_reader_ivar_name(c, recv, rn, rcls) : NULL;
-    if (!ivn) continue;
-    int ivi = comp_ivar_index(&c->classes[rcls], ivn);
-    if (ivi < 0) continue;
-    TyKind ivt = c->classes[rcls].ivar_types[ivi];
-    if (!ty_is_array(ivt) || ivt == TY_POLY_ARRAY) continue;
-    int ca2 = nt_ref(nt, id, "arguments");
-    int an2 = 0; const int *av2 = ca2 >= 0 ? nt_arr(nt, ca2, "arguments", &an2) : NULL;
-    if (!av2 || an2 != 1) continue;
-    TyKind at = infer_type(c, av2[0]);
-    if (at == TY_UNKNOWN) continue;
-    if (at == ty_array_elem(ivt)) continue;
     ivar_set_type(&c->classes[rcls], ivi, TY_POLY_ARRAY);
   }
 }
@@ -22200,12 +22193,7 @@ static int isa_node_diverges(Compiler *c, int node) {
       k == NK_ReturnNode || k == NK_RedoNode) return 1;
   /* a bare `raise` / `raise E` (or exit/abort/throw) also diverges, so a
      `raise unless v.is_a?(K)` guard proves K for the fall-through (#3150). */
-  if (k == NK_CallNode) {
-    const char *cn = nt_str(nt, node, "name");
-    if (cn && nt_ref(nt, node, "receiver") < 0 &&
-        is_diverging_call(cn))
-      return 1;
-  }
+  if (an_call_diverges(c, node)) return 1;
   if (k == NK_StatementsNode) {
     int n = 0; const int *bb = nt_arr(nt, node, "body", &n);
     return n > 0 && isa_node_diverges(c, bb[n - 1]);
@@ -22660,7 +22648,6 @@ static void mark_empty_array_operands(Compiler *c) {
    types as the bare-container default (poly array / STR_POLY hash), the same
    thing `x = []; x` returns. Skipped when the method has explicit returns:
    their unification (`return [1]` elsewhere) should keep narrowing. */
-static int an_subtree_has_return(const NodeTable *nt, int n, int depth);
 static void mark_empty_literal_tails(Compiler *c) {
   if (!c->empty_arr_recv || !c->empty_hash_recv) return;
   const NodeTable *nt = c->nt;
@@ -22708,7 +22695,7 @@ static void mark_empty_literal_tails(Compiler *c) {
   NT_FOREACH_KIND(nt, NK_BlockNode, blk) {
     int bs = nt_ref(nt, blk, "body");
     if (bs < 0 || nt_kind(nt, bs) != NK_StatementsNode) continue;
-    if (an_subtree_has_return(nt, bs, 0)) continue;
+    if (subtree_has_return(nt, bs, -1)) continue;
     MARK_EMPTY_TAIL(bs, 1);
   }
   /* A block whose tail is `next v` hands back v as its value, so an empty
@@ -23802,11 +23789,8 @@ static int mark_empty_hash_key_ctx(Compiler *c) {
     int si = (int)(sc - c->scopes);
     int all_empty = 0;
     for (int pass = 0; pass < 2; pass++) {
-      for (int r = lw_shared_first(c, ln, si); r >= 0; r = lw_shared_next(r)) {
-        int w = lw_shared_node(r);
+      for (int w = comp_lvw_first_valued(c, si, ln); w >= 0; w = comp_lvw_next_valued(c, w, si, ln)) {
         if (nt_kind(nt, w) != NK_LocalVariableWriteNode) continue;
-        const char *wn = nt_str(nt, w, "name");
-        if (!wn || !sp_streq(wn, ln) || comp_scope_of(c, w) != sc) continue;
         int wv = empty_hash_write_lit(c, nt_ref(nt, w, "value"));
         if (pass == 0) {
           if (wv < 0) { all_empty = 0; break; }
@@ -25507,15 +25491,6 @@ static int an_local_aliases_reach(const ALocalAliases *t, int si, const char *fr
    shared ivar)? */
 static int strbuf_container_stores_string(Compiler *c, const char *contn, Scope *conts);
 static int strbuf_container_stores_nonstring(Compiler *c, const char *contn, Scope *conts);
-/* A receiverless builtin raise leaves no value for a tail to share.
-   An override in the enclosing class's chain can return a value. */
-static int an_call_raises(Compiler *c, int node) {
-  const NodeTable *nt = c->nt;
-  return node >= 0 && nt_kind(nt, node) == NK_CallNode && nt_ref(nt, node, "receiver") < 0 &&
-         nt_str(nt, node, "name") && is_raise_alias(nt_str(nt, node, "name")) &&
-         !an_bare_call_class_owned(c, node) &&
-         call_target(c, node, -1, nt_str(nt, node, "name"), CT_TOP, NULL) < 0;
-}
 /* Is the last statement of statement list `st` a shared handle's slot
    (an_arg_is_shared_handle)? */
 static int an_stmts_last_shared(Compiler *c, int st) {
@@ -28254,7 +28229,7 @@ static int share_lift_poly_ivar_stores(Compiler *c, int cid, const char *name) {
     /* `o.name = v` (the attribute writer of the ivar) */
     if (an == 1 && strlen(cn) == ln && cn[ln - 1] == '=' && strncmp(cn, name + 1, ln - 1) == 0) v = av[0];
     /* `o.instance_variable_set(:@name, v)` */
-    else if (an == 2 && is_ivar_set(cn) && nt_kind(nt, av[0]) == NK_SymbolNode &&
+    else if (an == 2 && is_ivar_set_name(cn) && nt_kind(nt, av[0]) == NK_SymbolNode &&
              nt_str(nt, av[0], "value") && sp_streq(nt_str(nt, av[0], "value"), name))
       v = av[1];
     if (v >= 0) changed |= share_lift_value(c, v);
@@ -28969,19 +28944,6 @@ static int strbuf_demand_elem_arg(Compiler *c, int an) {
   else r = strbuf_container_source_walk(c, rr, 0, SB_DEMAND);
   sb_elem_nactive--;
   return r;
-}
-/* (a subtree too deep to walk counts as one with a return) */
-static int an_subtree_has_return(const NodeTable *nt, int n, int depth) {
-  if (n < 0) return 0;
-  if (depth > 200) return 1;
-  NodeKind k = nt_kind(nt, n);
-  if (k == NK_ReturnNode) return 1;
-  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode) return 0;
-  const SpNode *nd = &nt->nodes[n];
-  for (int i = 0; i < nd->nr; i++) if (an_subtree_has_return(nt, nd->r[i].ref, depth + 1)) return 1;
-  for (int i = 0; i < nd->na; i++)
-    for (int j = 0; j < nd->a[i].n; j++) if (an_subtree_has_return(nt, nd->a[i].ids[j], depth + 1)) return 1;
-  return 0;
 }
 /* A String builtin answering a new Array of new Strings nothing else holds
    (`s.split(",")`, `s.scan(re)`, `s.lines`, `s.chars`), or Dir's listing
@@ -38296,12 +38258,10 @@ static int index_write_gaps(Compiler *c, int call, int ix) {
   Scope *sc = comp_scope_of(c, recv);
   const char *nm = nt_str(nt, recv, "name");
   if (k < 1 || !sc || !nm) return 0;
-  for (int r = lw_shared_first(c, nm, (int)(sc - c->scopes)); r >= 0; r = lw_shared_next(r)) {
-    int id = lw_shared_node(r);
-    if (nt_kind(nt, id) != NK_LocalVariableWriteNode || comp_scope_of(c, id) != sc) continue;
-    const char *wn = nt_str(nt, id, "name");
+  for (int id = comp_lvw_first_valued(c, (int)(sc - c->scopes), nm); id >= 0; id = comp_lvw_next_valued(c, id, (int)(sc - c->scopes), nm)) {
+    if (nt_kind(nt, id) != NK_LocalVariableWriteNode) continue;
     int wv = nt_ref(nt, id, "value");
-    if (!wn || !sp_streq(wn, nm) || wv < 0 || nt_kind(nt, wv) != NK_ArrayNode) continue;
+    if (wv < 0 || nt_kind(nt, wv) != NK_ArrayNode) continue;
     int en = 0; nt_arr(nt, wv, "elements", &en);
     if (k > en) return 1;
   }
@@ -38922,11 +38882,8 @@ static int nested_elem_nilable(Compiler *c, int v, int depth) {
     Scope *sc = comp_scope_of(c, v);
     const char *nm = nt_str(nt, v, "name");
     if (!sc || !nm) return 0;
-    for (int r = lw_shared_first(c, nm, (int)(sc - c->scopes)); r >= 0; r = lw_shared_next(r)) {
-      int id = lw_shared_node(r);
+    for (int id = comp_lvw_first_valued(c, (int)(sc - c->scopes), nm); id >= 0; id = comp_lvw_next_valued(c, id, (int)(sc - c->scopes), nm)) {
       if (nt_kind(nt, id) != NK_LocalVariableWriteNode) continue;
-      const char *wn = nt_str(nt, id, "name");
-      if (!wn || !sp_streq(wn, nm) || comp_scope_of(c, id) != sc) continue;
       if (nested_elem_nilable(c, nt_ref(nt, id, "value"), depth + 1)) return 1;
     }
   }
@@ -41700,10 +41657,7 @@ static int aon_container(Compiler *c, int v, int depth) {
     const char *nm = nt_str(nt, v, "name");
     if (!sc || !nm) return 0;
     int saw = 0;
-    for (int r = lw_shared_first(c, nm, (int)(sc - c->scopes)); r >= 0; r = lw_shared_next(r)) {
-      int id = lw_shared_node(r);
-      const char *wn = nt_str(nt, id, "name");
-      if (!wn || !sp_streq(wn, nm) || comp_scope_of(c, id) != sc) continue;
+    for (int id = comp_lvw_first_valued(c, (int)(sc - c->scopes), nm); id >= 0; id = comp_lvw_next_valued(c, id, (int)(sc - c->scopes), nm)) {
       int wk = aon_write_kind(nt, id);
       if (wk < 0) return 0;
       if (!wk) continue;
@@ -41835,10 +41789,7 @@ static void mark_array_or_nil_slots(Compiler *c) {
         if (lv->arr_or_nil || lv->type != TY_POLY || lv->is_param || lv->is_block_param) continue;
         if (lv->is_cell || lv->rbs_seeded) continue;
         int saw = 0, ok = 1;
-        for (int r = lw_shared_first(c, lv->name, s); r >= 0 && ok; r = lw_shared_next(r)) {
-          int id = lw_shared_node(r);
-          const char *wn = nt_str(nt, id, "name");
-          if (!wn || !sp_streq(wn, lv->name) || comp_scope_of(c, id) != sc) continue;
+        for (int id = comp_lvw_first_valued(c, s, lv->name); id >= 0 && ok; id = comp_lvw_next_valued(c, id, s, lv->name)) {
           int wk = aon_write_kind(nt, id);
           if (wk < 0) { ok = 0; break; }
           if (!wk) continue;
@@ -42395,10 +42346,11 @@ static int mark_nullable_params_of_zsuper(Compiler *c, int id, int mi) {
    assignment under a modifier `if`) answered 0. A read is covered when an
    earlier statement of a list around it writes the local on every path; any
    other read may see the slot unassigned. */
-static int du_writes(const NodeTable *nt, int n, const char *nm, int depth);
-static int du_list_writes(const NodeTable *nt, int stmts, const char *nm, int depth) {
+static int du_writes(Compiler *c, int n, const char *nm, int depth);
+static int du_list_writes(Compiler *c, int stmts, const char *nm, int depth) {
+  const NodeTable *nt = c->nt;
   int bn = 0; const int *b = stmts >= 0 ? nt_arr(nt, stmts, "body", &bn) : NULL;
-  for (int i = 0; i < bn; i++) if (du_writes(nt, b[i], nm, depth + 1)) return 1;
+  for (int i = 0; i < bn; i++) if (du_writes(c, b[i], nm, depth + 1)) return 1;
   return 0;
 }
 /* Does pattern `n` bind local `nm` when it matches? A pattern that binds
@@ -42419,7 +42371,8 @@ static int du_pattern_binds(const NodeTable *nt, int n, const char *nm, int dept
   return 0;
 }
 /* Does evaluating node `n` write local `nm` on every path through it? */
-static int du_writes(const NodeTable *nt, int n, const char *nm, int depth) {
+static int du_writes(Compiler *c, int n, const char *nm, int depth) {
+  const NodeTable *nt = c->nt;
   if (n < 0 || depth > 64) return 0;
   switch (nt_kind(nt, n)) {
   case NK_LocalVariableWriteNode: case NK_LocalVariableOrWriteNode:
@@ -42432,76 +42385,77 @@ static int du_writes(const NodeTable *nt, int n, const char *nm, int depth) {
     if (wn && sp_streq(wn, nm)) return wk != NK_LocalVariableAndWriteNode;
     /* the value of `||=` and `&&=` runs only on one side of the test */
     if (wk == NK_LocalVariableOrWriteNode || wk == NK_LocalVariableAndWriteNode) return 0;
-    return du_writes(nt, nt_ref(nt, n, "value"), nm, depth + 1);
+    return du_writes(c, nt_ref(nt, n, "value"), nm, depth + 1);
   }
   case NK_MultiWriteNode: case NK_MultiTargetNode: {
     const char *keys[] = { "lefts", "rights" };
     for (int k = 0; k < 2; k++) {
       int ln = 0; const int *l = nt_arr(nt, n, keys[k], &ln);
-      for (int i = 0; i < ln; i++) if (du_writes(nt, l[i], nm, depth + 1)) return 1;
+      for (int i = 0; i < ln; i++) if (du_writes(c, l[i], nm, depth + 1)) return 1;
     }
     int r = nt_ref(nt, n, "rest");
-    if (r >= 0 && du_writes(nt, nt_kind(nt, r) == NK_SplatNode ? nt_ref(nt, r, "expression") : r, nm, depth + 1))
+    if (r >= 0 && du_writes(c, nt_kind(nt, r) == NK_SplatNode ? nt_ref(nt, r, "expression") : r, nm, depth + 1))
       return 1;
-    return du_writes(nt, nt_ref(nt, n, "value"), nm, depth + 1);
+    return du_writes(c, nt_ref(nt, n, "value"), nm, depth + 1);
   }
-  case NK_StatementsNode: return du_list_writes(nt, n, nm, depth);
+  case NK_StatementsNode: return du_list_writes(c, n, nm, depth);
   /* `case v in ...` (and `v => pat`, lowered to one) writes the name when
      every arm's pattern binds it or its body writes it, and the case has no
      else -- CRuby raises NoMatchingPatternError then -- or an else that
      writes it or raises */
   case NK_CaseMatchNode: {
-    if (du_writes(nt, nt_ref(nt, n, "predicate"), nm, depth + 1)) return 1;
+    if (du_writes(c, nt_ref(nt, n, "predicate"), nm, depth + 1)) return 1;
     int wn = 0; const int *w = nt_arr(nt, n, "conditions", &wn);
     if (wn < 1) return 0;
     for (int i = 0; i < wn; i++)
       if (!du_pattern_binds(nt, nt_ref(nt, w[i], "pattern"), nm, depth + 1) &&
-          !du_writes(nt, nt_ref(nt, w[i], "statements"), nm, depth + 1)) return 0;
+          !du_writes(c, nt_ref(nt, w[i], "statements"), nm, depth + 1)) return 0;
     int els = nt_ref(nt, n, "else_clause");
     if (els < 0) return 1;
-    if (du_writes(nt, els, nm, depth + 1)) return 1;
+    if (du_writes(c, els, nm, depth + 1)) return 1;
     int es = nt_ref(nt, els, "statements");
     int en = 0; const int *eb = es >= 0 ? nt_arr(nt, es, "body", &en) : NULL;
     if (!eb || en < 1 || nt_kind(nt, eb[en - 1]) != NK_CallNode) return 0;
-    const char *rn = nt_str(nt, eb[en - 1], "name");
-    return rn && sp_streq(rn, "raise") && nt_ref(nt, eb[en - 1], "receiver") < 0;
+    return an_call_diverges(c, eb[en - 1]);
   }
   /* `v => [a, b]` binds the pattern's names, or raises */
   case NK_MatchRequiredNode:
-    return du_writes(nt, nt_ref(nt, n, "value"), nm, depth + 1) ||
+    return du_writes(c, nt_ref(nt, n, "value"), nm, depth + 1) ||
            du_pattern_binds(nt, nt_ref(nt, n, "pattern"), nm, depth + 1);
-  case NK_ParenthesesNode: return du_writes(nt, nt_ref(nt, n, "body"), nm, depth + 1);
+  case NK_ParenthesesNode: return du_writes(c, nt_ref(nt, n, "body"), nm, depth + 1);
   case NK_BeginNode: {
     /* an ensure always runs; a rescue can finish the begin without the
        body's write, but without one an exception skips what follows */
     int en = nt_ref(nt, n, "ensure_clause");
-    if (en >= 0 && du_writes(nt, nt_ref(nt, en, "statements"), nm, depth + 1)) return 1;
+    if (en >= 0 && du_writes(c, nt_ref(nt, en, "statements"), nm, depth + 1)) return 1;
     if (nt_ref(nt, n, "rescue_clause") >= 0) return 0;
-    return du_writes(nt, nt_ref(nt, n, "statements"), nm, depth + 1);
+    return du_writes(c, nt_ref(nt, n, "statements"), nm, depth + 1);
   }
   case NK_IfNode: case NK_UnlessNode: {
-    if (du_writes(nt, nt_ref(nt, n, "predicate"), nm, depth + 1)) return 1;
+    if (du_writes(c, nt_ref(nt, n, "predicate"), nm, depth + 1)) return 1;
     int els = nt_ref(nt, n, nt_kind(nt, n) == NK_IfNode ? "subsequent" : "else_clause");
-    return els >= 0 && du_writes(nt, nt_ref(nt, n, "statements"), nm, depth + 1) &&
-           du_writes(nt, els, nm, depth + 1);
+    return els >= 0 && du_writes(c, nt_ref(nt, n, "statements"), nm, depth + 1) &&
+           du_writes(c, els, nm, depth + 1);
   }
-  case NK_ElseNode: return du_writes(nt, nt_ref(nt, n, "statements"), nm, depth + 1);
+  case NK_ElseNode: return du_writes(c, nt_ref(nt, n, "statements"), nm, depth + 1);
   case NK_CaseNode: {
-    if (du_writes(nt, nt_ref(nt, n, "predicate"), nm, depth + 1)) return 1;
+    if (du_writes(c, nt_ref(nt, n, "predicate"), nm, depth + 1)) return 1;
     int els = nt_ref(nt, n, "else_clause");
-    if (els < 0 || !du_writes(nt, els, nm, depth + 1)) return 0;
+    if (els < 0 || !du_writes(c, els, nm, depth + 1)) return 0;
     int wn = 0; const int *w = nt_arr(nt, n, "conditions", &wn);
     for (int i = 0; i < wn; i++)
-      if (!du_writes(nt, nt_ref(nt, w[i], "statements"), nm, depth + 1)) return 0;
+      if (!du_writes(c, nt_ref(nt, w[i], "statements"), nm, depth + 1)) return 0;
     return 1;
   }
-  case NK_AndNode: case NK_OrNode: return du_writes(nt, nt_ref(nt, n, "left"), nm, depth + 1);
-  case NK_WhileNode: case NK_UntilNode: return du_writes(nt, nt_ref(nt, n, "predicate"), nm, depth + 1);
+  case NK_AndNode: case NK_OrNode: return du_writes(c, nt_ref(nt, n, "left"), nm, depth + 1);
+  case NK_WhileNode: case NK_UntilNode: return du_writes(c, nt_ref(nt, n, "predicate"), nm, depth + 1);
   case NK_CallNode: {
-    if (du_writes(nt, nt_ref(nt, n, "receiver"), nm, depth + 1)) return 1;
+    if (du_writes(c, nt_ref(nt, n, "receiver"), nm, depth + 1)) return 1;
+    /* a safe navigation skips its arguments on a nil receiver */
+    if (nt_safe_nav(nt, n)) return 0;
     int a = nt_ref(nt, n, "arguments");
     int an = 0; const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &an) : NULL;
-    for (int i = 0; i < an; i++) if (du_writes(nt, av[i], nm, depth + 1)) return 1;
+    for (int i = 0; i < an; i++) if (du_writes(c, av[i], nm, depth + 1)) return 1;
     return 0;
   }
   default: return 0;
@@ -42517,7 +42471,8 @@ static int du_writes(const NodeTable *nt, int n, const char *nm, int depth) {
    times is scanned once per local (scale-test's flat programs). */
 typedef struct { int stmts; const char *nm; int first; } DUMemo;
 static DUMemo *du_memo; static int du_memo_cap, du_memo_n;
-static int du_first_write(const NodeTable *nt, int stmts, const char *nm) {
+static int du_first_write(Compiler *c, int stmts, const char *nm) {
+  const NodeTable *nt = c->nt;
   unsigned h = 2166136261u ^ (unsigned)stmts;
   for (const char *q = nm; *q; q++) { h ^= (unsigned char)*q; h *= 16777619u; }
   if (du_memo_n * 2 >= du_memo_cap) {
@@ -42541,7 +42496,7 @@ static int du_first_write(const NodeTable *nt, int stmts, const char *nm) {
   }
   int bn = 0; const int *b = nt_arr(nt, stmts, "body", &bn);
   int first = bn;
-  for (int i = 0; i < bn; i++) if (du_writes(nt, b[i], nm, 0)) { first = i; break; }
+  for (int i = 0; i < bn; i++) if (du_writes(c, b[i], nm, 0)) { first = i; break; }
   du_memo[j].stmts = stmts; du_memo[j].nm = nm; du_memo[j].first = first; du_memo_n++;
   return first;
 }
@@ -42619,7 +42574,8 @@ static int du_stmt_index(const NodeTable *nt, const int *par, DUPos *dp, int p, 
   }
   return dp->pos[cur];
 }
-int du_read_maybe_unset(const NodeTable *nt, const int *par, DUPos *dp, int rd, const char *nm) {
+int du_read_maybe_unset(Compiler *c, const int *par, DUPos *dp, int rd, const char *nm) {
+  const NodeTable *nt = c->nt;
   int cur = rd, below = -1;
   for (int guard = 0; guard < 4096; guard++) {
     int p = par[cur];
@@ -42646,7 +42602,7 @@ int du_read_maybe_unset(const NodeTable *nt, const int *par, DUPos *dp, int rd, 
     }
     if (pk == NK_StatementsNode) {
       int bn = 0; nt_arr(nt, p, "body", &bn);
-      int first = du_first_write(nt, p, nm);
+      int first = du_first_write(c, p, nm);
       /* the read inside or before that write's own statement is not covered */
       int at = du_stmt_index(nt, par, dp, p, cur);
       if (at >= 0 && at <= first) first = -1;
@@ -43718,7 +43674,7 @@ static void mark_nullable_int_locals(Compiler *c) {
         if (!dp.pos || !dp.done) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
         for (int k = 0; k < nt->count; k++) dp.pos[k] = -1;
       }
-      if (du_read_maybe_unset(nt, par, &dp, r, nm)) { lv->maybe_unset = 1; lv->nullable_int = 1; }
+      if (du_read_maybe_unset(c, par, &dp, r, nm)) { lv->maybe_unset = 1; lv->nullable_int = 1; }
     }
     free(par); free(dp.pos); free(dp.done);
     du_memo_free();
@@ -45657,14 +45613,10 @@ static void desugar_diverging_args(Compiler *c) {
     const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &n) : NULL;
     for (int i = 0; i < n && k < 0; i++) {
       if (nt_kind(nt, av[i]) == NK_SplatNode) break;
-      const char *dn = nt_kind(nt, av[i]) == NK_CallNode && nt_ref(nt, av[i], "receiver") < 0 ? nt_str(nt, av[i], "name") : NULL;
-      if (dn && is_diverging_call(dn)) k = i;
+      /* (a parenthesised one is left: its operand order is another shape) */
+      if (nt_kind(nt, av[i]) == NK_CallNode && an_call_diverges(c, av[i])) k = i;
     }
-    int own = k < 0 || an_bare_call_class_owned(c, av[k]);
-    for (int i = 0; !own && i < c->nscopes; i++)
-      own = c->scopes[i].class_id < 0 && c->scopes[i].def_node >= 0 && c->scopes[i].name &&
-            sp_streq(c->scopes[i].name, nt_str(nt, av[k], "name"));
-    if (own) continue;
+    if (k < 0) continue;
     int *st = malloc(sizeof(int) * (size_t)(n + 2)), ns = 0, recv = nt_ref(nt, id, "receiver");
     if (!st) continue;
     if (recv >= 0 && subtree_has_side_effect(c, recv)) st[ns++] = recv;
@@ -47595,7 +47547,7 @@ static int desugar_mutator_recv_rebind(Compiler *c) {
     int base = nt_ref(nt, id, "receiver");
     while (base >= 0 && nt_kind(nt, base) == NK_CallNode && nt_ref(nt, base, "receiver") >= 0 &&
            nt_str(nt, base, "name") &&
-           is_string_append(nt_str(nt, base, "name")))
+           is_append_concat(nt_str(nt, base, "name")))
       base = nt_ref(nt, base, "receiver");
     const char *pfx = NULL;
     switch (nt_kind(nt, base)) {
@@ -47703,7 +47655,7 @@ static int desugar_mutator_recv_rebind(Compiler *c) {
    rewrite; with no literal in sight it is only bound to __psym_N, which
    desugar_symbol_var_block_arg then sends as it sends any Symbol local. */
 #define PSB_MAX 64
-typedef struct { const char *v[PSB_MAX]; int n; } PsbSyms;
+typedef struct { const char *v[PSB_MAX]; int n; int dyn; } PsbSyms;   /* dyn: a Symbol made at run time reaches it too */
 
 /* The names the `&:name` shorthand lowers (see spinel_parse.c): an
    identifier with an optional `?` or `!`, and the unary operators, whose
@@ -47801,8 +47753,20 @@ static void psb_collect(Compiler *c, int node, int elems, PsbSyms *s, int depth)
       for (int e = 0; e < en; e++) psb_collect(c, els[e], 0, s, depth + 1);
     }
     return;
+  case NK_HashNode:   /* `{ k: :upcase }[:k]`: its values */
+    if (elems) {
+      int en = 0; const int *els = nt_arr(nt, node, "elements", &en);
+      for (int e = 0; e < en; e++)
+        if (nt_kind(nt, els[e]) == NK_AssocNode) psb_collect(c, nt_ref(nt, els[e], "value"), 0, s, depth + 1);
+    }
+    return;
+  case NK_InterpolatedSymbolNode:
+    if (!elems) s->dyn = 1;
+    return;
   case NK_CallNode: {
     const char *nm = nt_str(nt, node, "name");
+    /* `str.to_sym` / `str.intern`: a Symbol no literal names (#12796) */
+    if (!elems && nm && (sp_streq(nm, "to_sym") || sp_streq(nm, "intern"))) { s->dyn = 1; return; }
     if (!elems && nm && (sp_streq(nm, "[]") || sp_streq(nm, "first") || sp_streq(nm, "last") ||
                          sp_streq(nm, "sample") || sp_streq(nm, "fetch") || sp_streq(nm, "at")))
       psb_collect(c, nt_ref(nt, node, "receiver"), 1, s, depth + 1);
@@ -47845,6 +47809,13 @@ static void psb_collect(Compiler *c, int node, int elems, PsbSyms *s, int depth)
 }
 
 /* A new local read or write of `name`. */
+/* Can `node` evaluate to a Symbol: a literal, or one made at run time? */
+static int psb_may_be_symbol(Compiler *c, int node) {
+  PsbSyms syms; syms.n = 0; syms.dyn = 0;
+  psb_collect(c, node, 0, &syms, 0);
+  return syms.n > 0 || syms.dyn;
+}
+
 static int psb_local(NodeTable *nt, const char *type, const char *name) {
   int n = nt_new_node(nt, type);
   nt_node_set_str(nt, n, "name", name);
@@ -47932,11 +47903,14 @@ static int desugar_poly_symbol_block_arg(Compiler *c) {
     NodeKind ek = nt_kind(nt, ex);
     if (et != TY_POLY &&
         (et != TY_SYMBOL || ek == NK_LocalVariableReadNode || ek == NK_SymbolNode)) continue;
-    PsbSyms syms; syms.n = 0;
+    PsbSyms syms; syms.n = 0; syms.dyn = 0;
     psb_collect(c, ex, 0, &syms, 0);
+    /* (a Symbol made at run time beside another kind: sent by its name in
+       the last arm; one only ever a Symbol is the Symbol local's) */
+    if (et != TY_POLY) syms.dyn = 0;
     /* a Symbol from nowhere this reads is still a Symbol: named by a local,
        desugar_symbol_var_block_arg sends it */
-    if (syms.n == 0 && et != TY_SYMBOL) continue;
+    if (syms.n == 0 && !syms.dyn && et != TY_SYMBOL) continue;
     Scope *sc = comp_scope_of(c, id);
     if (!sc) continue;
     int first = nt->count;
@@ -47953,9 +47927,35 @@ static int desugar_poly_symbol_block_arg(Compiler *c) {
     nt_node_set_ref(nt, w1, "value", ex);
     stm[ns++] = w1;
     const char *passed = vn;
-    if (syms.n > 0) {
+    if (syms.n > 0 || syms.dyn) {
       /* built from the last arm up: `... : __psym_N` */
       int tail = psb_local(nt, "LocalVariableReadNode", vn);
+      /* a Symbol made at run time: `__psym_N.is_a?(Symbol) ?
+         lambda { |r, *a| r.public_send(__psym_N, *a) } : __psym_N` */
+      if (syms.dyn) {
+        int lam = nt_new_node(nt, "CallNode");
+        nt_node_set_str(nt, lam, "name", "to_proc");
+        nt_node_set_ref(nt, lam, "receiver", psb_local(nt, "LocalVariableReadNode", vn));
+        long long ln = nt_int(nt, id, "node_line", 0);
+        if (ln) nt_node_set_int(nt, lam, "node_line", ln);
+        comp_grow_node_arrays(c);
+        for (int j = first; j < nt->count; j++) c->nscope[j] = c->nscope[id];
+        sym_proc_lambda(c, lam, "public_send", psb_local(nt, "LocalVariableReadNode", vn));
+        char pa[64], pr2[64];
+        snprintf(pa, sizeof pa, "__svp_a_%s", comp_node_tag(c, lam));
+        snprintf(pr2, sizeof pr2, "__svp_r_%s", comp_node_tag(c, lam));
+        LocalVar *la = scope_local_intern(sc, pa); if (la) la->is_block_param = 1;
+        LocalVar *lr = scope_local_intern(sc, pr2); if (lr) lr->is_block_param = 1;
+        proc_param_syms_intern(c, lam);
+        int es = nt_new_node(nt, "ElseNode");
+        nt_node_set_ref(nt, es, "statements", te_stmts1(nt, tail));
+        int di = nt_new_node(nt, "IfNode");
+        nt_node_set_ref(nt, di, "predicate", te_call(nt, psb_local(nt, "LocalVariableReadNode", vn), "is_a?",
+                                                   te_args1(nt, te_const(nt, "Symbol")), -1));
+        nt_node_set_ref(nt, di, "statements", te_stmts1(nt, lam));
+        nt_node_set_ref(nt, di, "subsequent", es);
+        tail = di;
+      }
       int tst = nt_new_node(nt, "StatementsNode");
       nt_node_set_arr(nt, tst, "body", &tail, 1);
       int arm = nt_new_node(nt, "ElseNode");
@@ -47983,7 +47983,8 @@ static int desugar_poly_symbol_block_arg(Compiler *c) {
         arm = ifn;
       }
       int w2 = psb_local(nt, "LocalVariableWriteNode", bn);
-      nt_node_set_ref(nt, w2, "value", arm);
+      /* (with no literal arm, the run-time Symbol's alone) */
+      nt_node_set_ref(nt, w2, "value", syms.n > 0 ? arm : tail);
       stm[ns++] = w2;
       passed = bn;
     }
@@ -48005,8 +48006,8 @@ static int desugar_poly_symbol_block_arg(Compiler *c) {
     comp_grow_node_arrays(c);
     int encl = c->nscope[id];
     for (int j = first; j < nt->count; j++) c->nscope[j] = encl;
-    lv_set_type(scope_local_intern(sc, vn), syms.n > 0 ? TY_POLY : TY_SYMBOL);
-    if (syms.n > 0) lv_set_type(scope_local_intern(sc, bn), TY_POLY);
+    lv_set_type(scope_local_intern(sc, vn), syms.n > 0 || syms.dyn ? TY_POLY : TY_SYMBOL);
+    if (syms.n > 0 || syms.dyn) lv_set_type(scope_local_intern(sc, bn), TY_POLY);
     changed = 1;
   }
   return changed;
@@ -51833,6 +51834,8 @@ static void an_phase_desugar_register(Compiler *c) {
   lower_run(c, &lc, LW_NIL_BLOCK_ARG);
   lower_run(c, &lc, LW_GUARDED_INCLUDE);            /* include M unless include?(M) -> include M */
   lower_run(c, &lc, LW_CONST_SET_WRITE);            /* M.const_set(:N, v) -> M::N = v, a constant write to every pass */
+  AN_STEP_V("desugar_table_loop_const_sets", desugar_table_loop_const_sets(c)); /* %w[A B].each { |n| const_set(n, Class.new(P)) } -> one copy per entry, ahead of the builder lowering */
+  lower_run(c, &lc, LW_CONST_SET_WRITE);            /* ...and the copies' const_set("A", v) -> A = v */
   lower_run(c, &lc, LW_THREAD_START);               /* Thread.start / .fork -> Thread.new */
   lower_run(c, &lc, LW_MARSHAL_RESTORE);            /* Marshal.restore -> Marshal.load */
   lower_run(c, &lc, LW_SOCKET_OPEN);                /* TCPSocket.open(h, p) -> TCPSocket.new(h, p) */
@@ -51956,6 +51959,7 @@ static void an_phase_desugar_register(Compiler *c) {
   AN_STEP_V("desugar_extend_enumerable", desugar_extend_enumerable(c, &hs));
   host_end(c, &hs);
   AN_STEP_V("desugar_table_loop_defines", desugar_table_loop_defines(c));       /* COLORS.each { |k, v| define_method(k) { v } } -> one copy per entry */
+  lower_run(c, &lc, LW_CONST_SET_WRITE);            /* ...and the copies' const_set("N", v) -> N = v, for a loop a step above uncovered */
   AN_STEP_V("desugar_attr_const_splat", desugar_attr_const_splat(c));           /* attr_accessor(*FLAGS), FLAGS = %i[a b] -> attr_accessor(:a, :b) */
   AN_STEP_V("desugar_sclass_readers_through_class", desugar_sclass_readers_through_class(c)); /* class << self; attr_reader :x read as obj.class.x -> def x = @x */
   AN_STEP_V("desugar_fiber_prepended_init", desugar_fiber_prepended_init(c));       /* a prepended Fiber#initialize -> __spinel_init run on the new fiber */
@@ -56958,7 +56962,15 @@ static void an_presence_writes(Compiler *c, int id) {
       if (is_allocate_name(nm) ||
           (rr >= 0 && nt_kind(nt, rr) == NK_ConstantReadNode && is_marshal_load(key_name(c, rr), nm)))
         c->pres_noinit = 1; }
-    if (is_ivar_set(nm) && k0 != NK_SymbolNode && k0 != NK_StringNode) c->pres_any = 1;
+    if (is_ivar_set_name(nm) && k0 != NK_SymbolNode && k0 != NK_StringNode) {
+      c->pres_any = 1;
+      if (c->npres_dyn == c->cpres_dyn) {
+        c->cpres_dyn = c->cpres_dyn ? c->cpres_dyn * 2 : 8;
+        c->pres_dyn = (int *)realloc(c->pres_dyn, sizeof(int) * (size_t)c->cpres_dyn);
+        if (!c->pres_dyn) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+      }
+      c->pres_dyn[c->npres_dyn++] = id;
+    }
     else if (is_ivar_remove_name(nm) && (k0 == NK_SymbolNode || k0 == NK_StringNode))
       comp_pres_note(c, nt_str(nt, av[0], k0 == NK_SymbolNode ? "value" : "content"), PRES_REMOVED);
     else if (is_send_family(nm) || is_method_ref_name(nm)) {
@@ -58163,8 +58175,6 @@ void analyze_program(Compiler *c) {
   AN_STEP_V("mark_reader_identity_operands", mark_reader_identity_operands(c));
   /* the representation flags are final from here (repr.h) */
   repr_seal(c);
-  /* no pass between the record's phase and the seal moved its inputs */
-  order_facts_check(c);
   /* the block bodies codegen types per arm, typed here once (#7483) */
   AN_PHASE("arm_facts", an_arm_facts(c));
   /* whole-program conservative nothrow / may_raise facts for setjmp elision */

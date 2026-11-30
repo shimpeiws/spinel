@@ -1297,14 +1297,20 @@ int an_blockless_tuples_kept(Compiler *c, int id) {
 /* `poly.upto(lim [, exclusive])` whose receiver may be a String at run
    time: a limit that is a String or boxed, or the exclusive flag only
    String#upto takes. Its own emitter tests the receiver's tag
-   (emit_poly_str_upto); with an Integer limit the Integer face keeps it. */
+   (emit_poly_str_upto); with an Integer limit the Integer face keeps it.
+   `poly.downto(lim)` with a limit that is boxed or a Bignum likewise: a
+   Bignum receiver walks down boxed, where the Integer face converted it
+   and raised RangeError (#12801). */
 int an_poly_str_upto(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver");
   int a = nt_ref(nt, id, "arguments"), an = 0;
   const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &an) : NULL;
-  if (!name || !is_upto_name(name) || recv < 0 || an < 1 || an > 2) return 0;
+  /* (downto too, which a Bignum receiver walks the same way down: no
+     String#downto and no exclusive flag) */
+  int down = name && sp_streq(name, "downto");
+  if (!name || !(is_upto_name(name) || down) || recv < 0 || an < 1 || an > (down ? 1 : 2)) return 0;
   if (nt_argv_has(nt, av, an, NT_ARG_SPLAT | NT_ARG_KEYWORDS | NT_ARG_BLOCK)) return 0;
   if (nt_call_has_block_arg(nt, id)) return 0;
   if (infer_type(c, recv) != TY_POLY || an_user_defines_or_reads(c, name)) return 0;
@@ -2770,7 +2776,7 @@ static int an_poly_class_live(Compiler *c, int k) {
 static int an_poly_cands_live(Compiler *c, const PolyCand *pcs, int npc, const char *name) {
   for (int pi = 0; pi < npc; pi++) {
     int k = pcs[pi].cls;
-    if (c->classes[k].is_native_class
+    if (c->classes[k].is_native_class && comp_native_binding_class(c, k, name) >= 0
           ? c->classes[k].ctor_reachable && comp_native_method_find(c, k, name, 0, 0) >= 0
           : an_poly_class_live(c, k)) return 1;
   }
@@ -2796,7 +2802,10 @@ static TyKind an_user_read_ty(Compiler *c, int id, const char *name, int argc) {
   int recv = nt_ref(c->nt, id, "receiver");
   for (int k = 0; k < c->nclasses; k++) {
     if (cls_fact_excludes(c, recv, k)) continue;
-    if (c->classes[k].is_native_class) {
+    /* (a native class the program constructs answers a def the package
+       wrote in Ruby on it as a class of the program does, below: the
+       dispatch's arm is that def's, comp_native_binding_class) */
+    if (c->classes[k].is_native_class && comp_native_binding_class(c, k, name) >= 0) {
       int nmk = comp_native_method_find(c, k, name, argc, 0);
       if (nmk >= 0 && native_takes(&c->native_methods[nmk], argc)) {
         TyKind nr = sp_streq(c->native_methods[nmk].ret, "self")
@@ -2835,8 +2844,10 @@ int an_user_ret_disagrees(Compiler *c, const char *name, TyKind want) {
   int live = an_poly_name_live(c, name);
   for (int k = 0; k < c->nclasses; k++) {
     /* a native class answers by its declared bindings, as the dispatch
-       arms do (#4504); a Ruby-side def on it has no arm to disagree with */
-    if (!c->classes[k].is_native_class) continue;
+       arms do (#4504) -- unless the program constructs it and a def the
+       package wrote in Ruby on it answers the name (comp_native_binding_class,
+       #9903): that def's arm is counted with the program's classes below */
+    if (!c->classes[k].is_native_class || comp_native_binding_class(c, k, name) < 0) continue;
     int nmi = comp_native_method_find(c, k, name, 0, 0);
     if (nmi >= 0) {
       TyKind r = sp_streq(c->native_methods[nmi].ret, "self")
@@ -2848,7 +2859,7 @@ int an_user_ret_disagrees(Compiler *c, const char *name, TyKind want) {
   int nr; const int *rp = comp_name_responders(c, name, 0, &nr);
   for (int i = 0, k = 0; rp ? i < nr : k < c->nclasses; i++, k++) {
     if (rp) k = rp[2 * i];
-    if (c->classes[k].is_native_class) continue;
+    if (c->classes[k].is_native_class && comp_native_binding_class(c, k, name) >= 0) continue;
     if (live && !an_poly_class_live(c, k)) continue;
     int mi = rp ? rp[2 * i + 1] : comp_method_in_chain(c, k, name, NULL);
     if (mi < 0 || mi >= c->nscopes) continue;
@@ -3266,6 +3277,23 @@ TyKind infer_call(Compiler *c, int id) {
   if (t == TY_UNKNOWN && builtin_count_refused_boxed(c, id)) return TY_POLY;
   if (t == TY_UNKNOWN && poly_scalar_row_call(c, id)) return TY_POLY;
   if (t == TY_UNKNOWN && poly_cls_value_answers(c, id)) return TY_POLY;
+  /* an Enumerable walk with a literal block on a boxed receiver that nothing
+     above typed (`h = Hash.new(0)` that no store typed, filled through a
+     tap's block parameter): the emitter drives the block through the
+     runtime walk (sp_poly_enum_proc), whose answer is boxed. Typed unknown,
+     the call was a NoMethodError, or emitted for its effect and read as nil
+     (#12772). */
+  if (t == TY_UNKNOWN && !g_infer_optimistic && nt_kind(c->nt, id) == NK_CallNode) {
+    const char *wn = nt_str(c->nt, id, "name");
+    int wr = nt_ref(c->nt, id, "receiver"), wb = nt_ref(c->nt, id, "block");
+    /* (a variable's read: a chain on a blockless call, `kw.transform_values
+       .each_with_index { }`, is the Enumerator lowering's) */
+    NodeKind wrk = wr >= 0 ? nt_kind(c->nt, nt_paren_single(c->nt, wr)) : NK_NONE;
+    int wac = 0; call_args(c->nt, id, &wac);
+    if (wn && wb >= 0 && nt_kind(c->nt, wb) == NK_BlockNode && poly_enum_op_for(wn) && wac == 0 && !nt_safe_nav(c->nt, id) &&
+        (wrk == NK_LocalVariableReadNode || wrk == NK_InstanceVariableReadNode) && comp_ntype(c, wr) == TY_POLY)
+      return TY_POLY;
+  }
   return t;
 }
 
@@ -4255,7 +4283,14 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
       for (int pi = 0; pi < npc; pi++) {
         int k = pcs[pi].cls;
         if (an_builtin_only) continue;   /* the builtin answer alone is wanted */
-        if (c->classes[k].is_native_class) {
+        /* A native class answers by its bindings -- or, when the program
+           constructs it, by a def the package wrote in Ruby on it
+           (StringIO#reopen), which the dispatch emits as a class's own arm
+           (comp_native_binding_class, #9903): that def's return joins the
+           union below as any class's does. Read from the bindings alone, the
+           union left the def's StringIO out, and the slot it shared with a
+           program class's own `reopen` was that class's pointer. */
+        if (c->classes[k].is_native_class && comp_native_binding_class(c, k, name) >= 0) {
           /* A native class no reachable code constructs is no candidate: its
              binding's return type must not widen the union (a dead FFI
              wrapper's Vector2 put a float `x` beside every int `x`, #4460).
@@ -4652,7 +4687,7 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
         if (bop_io_library_row(lop) || io_library_count_refused(c, id, lop, name))
           { *out = an_poly_concrete(c, id, name, an_bop_result(c, lop, TY_IO, id, argc, argv)); return 1; }
       }
-      if ((sp_streq(name, "__sp_tty_mode") || sp_streq(name, "__sp_tty_restore")) && argc == 1)
+      if ((sp_streq(name, "__sp_tty_mode") || sp_streq(name, "__sp_tty_restore")) && (argc == 1 || argc == 4))
         { *out = an_poly_concrete(c, id, name, TY_INT); return 1; }
       /* a boxed socket's non-blocking connect and options, as the TY_IO arms
          type them */
@@ -4756,6 +4791,8 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
       /* getbyte's byte or nil, the handle from binmode and set_encoding, nil
          from the half closes, as the TY_IO arm types them */
       if (sp_streq(name, "getbyte") && argc == 0) { *out = an_poly_concrete(c, id, name, TY_POLY); return 1; }
+      /* external_encoding: an Encoding or nil, as the TY_IO row types it */
+      if (sp_streq(name, "external_encoding") && argc == 0) { *out = an_poly_concrete(c, id, name, TY_POLY); return 1; }
       if ((sp_streq(name, "binmode") && argc == 0) ||
           (sp_streq(name, "set_encoding") && (argc == 1 || argc == 2) && !nt_argv_has_splat(nt, argv, argc) &&
            nt_argv_kwh(nt, argv, argc) < 0))
@@ -5182,6 +5219,11 @@ static int infer_builtin_cmethod_call(Compiler *c, int id, const NodeTable *nt, 
         (((sp_streq(name, "default_external") || sp_streq(name, "default_internal")) && argc == 0) ||
          ((sp_streq(name, "default_external=") || sp_streq(name, "default_internal=")) && argc == 1)))
       { *out = TY_POLY; return 1; }
+    /* Encoding.compatible?(a, b): an Encoding or nil */
+    if (rk == NK_ConstantReadNode &&
+        key_name(c, recv) && sp_streq(key_name(c, recv), "Encoding") &&
+        sp_streq(name, "compatible?") && argc == 2 && !nt_argv_has_splat(nt, argv, argc))
+      { *out = TY_POLY; return 1; }
     /* Encoding.list: an Array of them */
     if (rk == NK_ConstantReadNode &&
         key_name(c, recv) && sp_streq(key_name(c, recv), "Encoding") &&
@@ -5591,7 +5633,7 @@ static int infer_handle_call(Compiler *c, int id, const NodeTable *nt, const cha
     if (sp_streq(name, "write_nonblock")) { *out = TY_INT; return 1; }
     if (sp_streq(name, "read_nonblock")) { *out = TY_STRING; return 1; }
     /* IO#raw / IO#noecho's mode switch and restore (desugar_io_console_modes) */
-    if ((sp_streq(name, "__sp_tty_mode") || sp_streq(name, "__sp_tty_restore")) && argc == 1) { *out = TY_INT; return 1; }
+    if ((sp_streq(name, "__sp_tty_mode") || sp_streq(name, "__sp_tty_restore")) && (argc == 1 || argc == 4)) { *out = TY_INT; return 1; }
     if (sp_streq(name, "each_line") || sp_streq(name, "each") ||
         sp_streq(name, "each_char") || sp_streq(name, "each_byte") ||
         sp_streq(name, "each_codepoint")) {
@@ -5980,10 +6022,11 @@ static int infer_string_recv_call(Compiler *c, int id, const NodeTable *nt, cons
     if (sp_streq(name, "unpack") && nt_ref(nt, id, "block") < 0 && (argc == 1 || argc == 2))
       { *out = argc == 1 ? an_unpack_lit_type(nt, argv[0]) : TY_POLY_ARRAY; return 1; }
     /* byteindex/byterindex over a String or Regexp needle -> byte offset or
-       nil. */
+       nil. A poly needle too: str_arms_poly_pattern dispatches it to the same
+       String and Regexp arms, so the call answers the same oint. */
     if ((sp_streq(name, "byteindex") || sp_streq(name, "byterindex")) &&
         (argc == 1 || argc == 2) &&
-        (comp_ntype(c, argv[0]) == TY_STRING || comp_ntype(c, argv[0]) == TY_REGEX))
+        (comp_ntype(c, argv[0]) == TY_STRING || comp_ntype(c, argv[0]) == TY_REGEX || comp_ntype(c, argv[0]) == TY_POLY))
       { *out = TY_INT; return 1; }
     if (sp_streq(name, "each_line") && nt_ref(nt, id, "block") < 0 &&
         string_line_args(c, argc, argv))
@@ -6771,7 +6814,7 @@ static int infer_class_module_call(Compiler *c, int id, const NodeTable *nt, con
       if (nc == 0 && nwrong > 0 && !has_blk && core_method_vis("Class", name, 1, NULL) != 1)
         { *out = wret == TY_UNKNOWN ? TY_POLY : wret; return 1; }
     }
-    if (argc == 1 && is_ivar_access(name) && !is_ivar_set(name)) {
+    if (argc == 1 && is_ivar_access(name) && !is_ivar_set_name(name)) {
       int ci = class_recv_static_ci(c, recv);
       if (ci < 0 || call_target(c, id, ci, name, CT_CMETHOD, NULL) < 0)
         { *out = TY_POLY; return 1; }
@@ -7285,6 +7328,7 @@ static int infer_receiverless_call(Compiler *c, int id, const NodeTable *nt, con
     if ((is_format_alias(name)) && argc >= 1) { *out = TY_STRING; return 1; }
     if (sp_streq(name, "system") && argc >= 1) { *out = TY_POLY; return 1; }  /* true, false, or nil when the command cannot run */
     if (sp_streq(name, "`") && argc == 1 && nt_kind(nt, argv[0]) != NK_SplatNode) { *out = TY_STRING; return 1; }  /* the command's output */
+    if (sp_streq(name, "fork") && argc == 0 && nt_ref(nt, id, "block") >= 0) { *out = TY_INT; return 1; }  /* the child's pid; the child does not return */
     if (sp_streq(name, "trap") && argc >= 1) { *out = TY_POLY; return 1; }  /* the previous handler: a command string or a Proc */
     /* at_exit answers the Proc it registered, so the handler stays callable (#3727) */
     if (sp_streq(name, "at_exit") && nt_ref(nt, id, "block") >= 0) {
@@ -8312,7 +8356,7 @@ static int infer_exception_call(Compiler *c, int id, const NodeTable *nt, const 
     if (sp_streq(name, "errno")) { *out = TY_POLY; return 1; }           /* SystemCallError#errno: the Errno:: class's number, nil for the parent (#4560) */
     if (sp_streq(name, "name")) { *out = TY_POLY; return 1; }            /* NameError#name, nil otherwise */
     if (sp_streq(name, "path")) { *out = TY_POLY; return 1; }            /* LoadError#path: a String, or nil for one raised by hand */
-    if (is_copy_alias(name)) { *out = rt; return 1; }  /* a copy keeps the (subclass) type */
+    if (is_object_copy(name)) { *out = rt; return 1; }  /* a copy keeps the (subclass) type */
     if (sp_streq(name, "key") || sp_streq(name, "receiver") || sp_streq(name, "args") ||
         sp_streq(name, "reason") || sp_streq(name, "exit_value") ||
         sp_streq(name, "tag") || sp_streq(name, "value"))
@@ -9920,7 +9964,7 @@ static TyKind infer_call_inner(Compiler *c, int id) {
   /* Kernel#dup / #clone an alias captured on a program object
      (builtin_only), or Kernel#freeze a super is: a copy of the receiver, or
      the receiver, whatever the class's own method of the name answers */
-  if ((bonly || cplan_builtin_call(c, id)) && recv >= 0 && (is_copy_alias(name) || is_freeze_name(name))) {
+  if ((bonly || cplan_builtin_call(c, id)) && recv >= 0 && (is_object_copy(name) || is_freeze_name(name))) {
     TyKind crt = infer_type(c, recv);
     if (ty_is_object(crt)) return crt;
   }
@@ -10064,7 +10108,7 @@ static TyKind infer_call_inner(Compiler *c, int id) {
      at run time: answering UNKNOWN left the slot open to the usage rules, and an
      int-keyed `copy[i] = v` then typed the copy of an Array as a HASH -- the
      method answered `{}` where CRuby answered an Array (#3952). */
-  if (recv >= 0 && argc == 0 && (is_copy_alias(name)) &&
+  if (recv >= 0 && argc == 0 && is_object_copy(name) &&
       infer_type(c, recv) == TY_POLY) {
     if (c->poly_builtin_ty && !an_pure_reads && id < c->node_cap) comp_set_poly_builtin_ty(c, id, TY_POLY);
     return an_planned_call_ret(c, id, TY_POLY);
@@ -10794,6 +10838,13 @@ int an_call_diverges(Compiler *c, int id) {
   int diverges = !an_bare_call_class_owned(c, last) && call_target(c, last, -1, nm, CT_TOP, NULL) < 0;
   mtab_pop(c, mt_was);
   return diverges;
+}
+/* ...and a bare raise or fail that reaches Kernel's: what raises into a
+   rescue (a throw is caught by a caller that goes on, an exit is not
+   rescued by a plain rescue) */
+int an_call_raises(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  return an_call_diverges(c, id) && is_raise_alias(nt_str(nt, nt_paren_single(nt, id), "name"));
 }
 /* Whether call `w`, named `wn`, can run a method the program defines: a
    receiverless call (or one on self) when some user method has the name; a
@@ -13044,13 +13095,7 @@ TyKind infer_uncached(Compiler *c, int id) {
        comes from the rescue arms alone, so their type must not widen (#2739) */
     if (body >= 0 && nt_ref(nt, id, "rescue_clause") >= 0) {
       int bn = 0; const int *bs = nt_arr(nt, body, "body", &bn);
-      if (bn > 0 && bs) {
-        const char *lt = nt_type(nt, bs[bn - 1]);
-        const char *lnm = (lt && sp_streq(lt, "CallNode")) ? nt_str(nt, bs[bn - 1], "name") : NULL;
-        if (lnm && (is_raise_alias(lnm)) &&
-            nt_ref(nt, bs[bn - 1], "receiver") < 0)
-          r = TY_VOID;
-      }
+      if (bn > 0 && bs && an_call_raises(c, bs[bn - 1])) r = TY_VOID;
     }
     /* An empty container body reads UNKNOWN for want of an element type, not
        because it diverges. Left as "no value" the begin took the handler's
@@ -13148,14 +13193,7 @@ TyKind infer_uncached(Compiler *c, int id) {
       if (an_empty_container_kind(c, e)) return TY_POLY;
       /* a KNOWN diverging form never produces a try value however the
          fixpoint settles: keep the rescue arm's type for it */
-      NodeKind ety_k = nt_kind(nt, e);
-      if (ety_k == NK_CallNode && nt_ref(nt, e, "receiver") < 0) {
-        const char *en = nt_str(nt, e, "name");
-        if (en && (sp_streq(en, "throw") || sp_streq(en, "raise") ||
-                   sp_streq(en, "exit") || sp_streq(en, "abort") ||
-                   sp_streq(en, "exit!")))
-          return rt;
-      }
+      if (an_call_diverges(c, e)) return rt;
       return (rt == TY_UNKNOWN || rt == TY_VOID) ? rt : TY_POLY;
     }
     return ty_unify(et, rt);

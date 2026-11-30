@@ -11930,7 +11930,22 @@ int bind_call_params(Compiler *c, int call_id, int mi) {
   int args = mi >= 0 ? nt_ref(c->nt, call_id, "arguments") : -1;
   int argc = 0;
   const int *argv = args >= 0 ? nt_arr(c->nt, args, "arguments", &argc) : NULL;
-  return bind_args_params(c, call_id, mi, argv, argc);
+  int changed = bind_args_params(c, call_id, mi, argv, argc);
+  /* A call bound to a version entry reaches whichever arm its cells pick at
+     run time, so every arm's method takes the call's arguments too. Bound
+     only into the entry's own parameters, the arms' stay untyped until the
+     entry's synthesized forwarding calls are themselves bound -- a fixpoint
+     generation late, which consumers asking mid-round never see (a call
+     whose window opens before the callee's first def bound the late entry,
+     and the callee's parameters read TY_UNKNOWN for the whole desugar
+     stage). */
+  if (mi >= 0 && c->scopes[mi].entry) {
+    int arms[VER_MAX_ARMS + 1];
+    int na = ver_entry_targets(c, mi, arms, NULL);
+    for (int j = 0; j < na; j++)
+      if (arms[j] >= 0 && arms[j] != mi) changed |= bind_args_params(c, call_id, arms[j], argv, argc);
+  }
+  return changed;
 }
 
 /* A newly observed protocol edge must not narrow an unknown operand:

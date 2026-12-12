@@ -22829,6 +22829,14 @@ int ver_entry_targets(const Compiler *c, int e, int *out, int *tests) {
   if (n > 1 && out[n - 1] < 0 && c->scopes[e].entry == ENTRY_NAMED) out[n - 1] = out[n - 2];
   return n;
 }
+/* The call at the head of entry e's arm k, which arm k's pin is of
+   (ver_entry_targets), or -1. */
+int ver_entry_arm_call(const Compiler *c, int e, int k) {
+  const NodeTable *nt = c->nt;
+  int at = ver_first_stmt(nt, nt_ref(nt, c->scopes[e].def_node, "body"));
+  for (; at >= 0 && k > 0 && nt_kind(nt, at) == NK_IfNode; k--) at = nt_ref(nt, at, "subsequent");
+  return at >= 0 && !k ? ver_first_stmt(nt, nt_ref(nt, at, "statements")) : -1;
+}
 /* Is arm k of entry e an undef's, which raises (ver_entry_make)? */
 static int ver_arm_undef(const Compiler *c, int e, int k) {
   const NodeTable *nt = c->nt;

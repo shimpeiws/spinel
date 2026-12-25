@@ -476,6 +476,40 @@ expect "carried-C with a wrapped CC" "40" "$(echo "$OUT" | tail -1)"
   if "$SPIN" build >/dev/null 2>&1; then fail "sigdump: an own sidecar beside the dump seeded nothing"; fi
 )
 
+# --- build/, vendor/, and excluded .rbs files seed no build ----------------------
+# A leftover build/dist tree vendoring another package's sigs was picked up by
+# the project-wide `**/*.rbs` scan, and two files declaring the same method
+# with different signatures stopped `spin build`/`test` before compiling. The
+# same goes for vendored trees and paths `[package] exclude` names; touching
+# a build/ or vendor/ sidecar must not even invalidate the build.
+(
+  cd "$WORK"
+  "$SPIN" new rbsignore >/dev/null
+  cd rbsignore
+  printf '[package]\nname = "rbsignore"\nexclude = ["ignored"]\n' > spin.toml
+  printf 'puts "ok"\n' > test/smoke_test.rb
+  printf 'ok\n' > test/smoke_test.rb.expected
+  mkdir -p build/dist/vendor/sig vendor/other ignored
+  printf 'class BigDecimal\n  def %%: (Integer) -> BigDecimal\nend\n' > build/dist/vendor/sig/a.rbs
+  printf 'class BigDecimal\n  def %%: (Float) -> Float\nend\n' > build/dist/vendor/sig/b.rbs
+  printf 'class BigDecimal\n  def %%: (Integer) -> BigDecimal\nend\n' > vendor/other/a.rbs
+  printf 'class BigDecimal\n  def %%: (Float) -> Float\nend\n' > vendor/other/b.rbs
+  printf 'class (\n' > ignored/broken.rbs
+  "$SPIN" build >/dev/null 2>&1 || fail "rbsignore: build/ or vendor/ .rbs seeded the build"
+  expect "rbsignore test" "1/1 passed" "$("$SPIN" test 2>&1 | tail -1)"
+  FLAGS=$("$SPIN" flags 2>/dev/null) || fail "rbsignore: flags failed"
+  case "$FLAGS" in
+    *build/dist*|*vendor/other*|*ignored/broken.rbs*) fail "rbsignore: spin flags names an excluded .rbs: $FLAGS" ;;
+  esac
+  sleep 1.1
+  touch build/dist/vendor/sig/a.rbs vendor/other/a.rbs
+  OUT=$("$SPIN" build 2>&1 | tail -1)
+  case "$OUT" in
+    *"(up to date)"*) ;;
+    *) fail "rbsignore: touching an ignored .rbs rebuilt or failed: $OUT" ;;
+  esac
+)
+
 # --- unresolved require is a hard error (spin sets SPINEL_STRICT_REQUIRE) ---------
 printf 'require "nosuchgem"\nputs 1\n' > bin/broken.rb
 if "$SPIN" build broken >/dev/null 2>"$WORK/gate.err"; then

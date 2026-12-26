@@ -557,7 +557,7 @@ def newest_native_input(dir, newest, excl)
     if File.directory?(p2)
       newest = newest_native_input(p2, newest, excl)
     elsif e.end_with?(".h")
-      m = File.mtime(p2).to_i
+      m = File.mtime(p2).to_f
       newest = m if m > newest
     end
   end
@@ -690,7 +690,7 @@ def native_objs_for(name, dir, version, inc_deps = "")
   odir = native_cache_dir(native_objs_key(name, dir, version))
   flags_file = File.join(odir,"pkg-config.flags")
   hdr = spinel_hdr_dir
-  hnew = newest_native_input(dir, 0, excl)
+  hnew = newest_native_input(dir, 0.0, excl)
   dep_inc_flags = ""
   dep_stamp = ""
   inc_deps.split("\n").each do |dr|
@@ -706,7 +706,7 @@ def native_objs_for(name, dir, version, inc_deps = "")
   File.delete(flags_file) if flags_changed && File.file?(flags_file)
   cs.split("\n").each do |c|
     next if c == ""
-    m = File.mtime(c).to_i
+    m = File.mtime(c).to_f
     hnew = m if m > hnew
   end
   # The runtime headers are part of the object's inputs: a package's C is
@@ -719,7 +719,7 @@ def native_objs_for(name, dir, version, inc_deps = "")
     ["spinel/runtime.h", "spinel_rt.h", "sp_alloc.h", "sp_gc.h", "sp_types.h"].each do |h|
       f = File.join(hdr, h)
       next unless File.exist?(f)
-      m = File.mtime(f).to_i
+      m = File.mtime(f).to_f
       hnew = m if m > hnew
     end
   end
@@ -736,7 +736,7 @@ def native_objs_for(name, dir, version, inc_deps = "")
     [["", ""], ["_mt", " -DSP_THREADS -ftls-model=initial-exec"]].each do |suffix, flags|
       o = File.join(odir, base + suffix + ".o")
       mkdir_p_path(File.dirname(o)) if rel.include?("/")
-      if flags_changed || !File.exist?(o) || File.mtime(o).to_i < hnew || ENV["SPIN_NO_NATIVE_CACHE"].to_s != ""
+      if flags_changed || !File.exist?(o) || File.mtime(o).to_f < hnew || ENV["SPIN_NO_NATIVE_CACHE"].to_s != ""
         cmd = native_cc + " -O2" + flags + package_flags + " -c " + sh_single_quote(c) + " -I " + sh_single_quote(dir) + dep_inc_flags
         cmd += " -I " + sh_single_quote(hdr) if hdr != ""
         cmd += " -o " + sh_single_quote(o)
@@ -1650,11 +1650,11 @@ def newest_mtime(dir, newest, skip = nil, rb: true)
     p2 = File.join(dir, e)
     next if e == "build" || e == "vendor" || e == skip
     if File.directory?(p2)
-      m = rb ? File.mtime(p2).to_i : 0
+      m = rb ? File.mtime(p2).to_f : 0.0
       newest = m if m > newest
       newest = newest_mtime(p2, newest, rb: rb)
     elsif (rb && e.end_with?(".rb")) || other_source?(e)
-      m = File.mtime(p2).to_i
+      m = File.mtime(p2).to_f
       newest = m if m > newest
     end
   end
@@ -1688,16 +1688,18 @@ end
 # rb: false is for an executable whose own .rb files the compiler names, and
 # whose other sources are listed (build_inputs).
 def inputs_mtime(prj, tests: true, rb: true)
-  newest = newest_mtime(prj.root, 0, tests ? nil : "test", rb: rb)
+  newest = newest_mtime(prj.root, 0.0, tests ? nil : "test", rb: rb)
   prj.dep_paths.each do |d|
-    m = rb ? File.mtime(d).to_i : 0
+    m = rb ? File.mtime(d).to_f : 0.0
     newest = m if m > newest
     newest = newest_mtime(d, newest, rb: rb)
   end
   # Runtime-only changes relink the archives without changing the compiler.
   # Use the same prerequisites we hand external builds through flags --deps.
   toolchain_deps.each do |path|
-    newest = File.mtime(path).to_i if File.file?(path) && File.mtime(path).to_i > newest
+    next unless File.file?(path)
+    m = File.mtime(path).to_f
+    newest = m if m > newest
   end
   newest
 end
@@ -1727,12 +1729,12 @@ end
 # The newest mtime of the .rb and .rbs files build_inputs names, -1 when one is
 # missing.
 def loaded_mtime(inputs)
-  newest = -1
+  newest = -1.0
   inputs.split("\n").each do |l|
     next unless l.start_with?("file ")
     path = l.split(" ", 3)[2]
-    return -1 unless File.file?(path)
-    m = File.mtime(path).to_i
+    return -1.0 unless File.file?(path)
+    m = File.mtime(path).to_f
     newest = m if m > newest
   end
   newest
@@ -2230,7 +2232,7 @@ def loaded_older?(stamp, out)
   inputs = File.exist?(stamp) ? File.read(stamp) : ""
   return true if inputs == ""
   loaded = loaded_mtime(inputs)
-  loaded >= 0 && File.mtime(out).to_i > loaded
+  loaded >= 0 && File.mtime(out).to_f > loaded
 end
 
 # Is `out` built from `inputs`, as `stamp` recorded them, and newer than all of
@@ -2239,7 +2241,7 @@ end
 # once the file it named is deleted.
 def built_from?(prj, out, stamp, inputs, native)
   return false if inputs == "" || !File.exist?(stamp) || File.read(stamp) != inputs
-  built = File.mtime(out).to_i
+  built = File.mtime(out).to_f
   return false unless built > native && built > inputs_mtime(prj, tests: false, rb: false)
   loaded = loaded_mtime(inputs)
   loaded >= 0 && built > loaded
@@ -2252,19 +2254,19 @@ def cmd_build(prj, targets, extra)
   need = inputs_mtime(prj, tests: false)
   # A file deleted from the project's own directory moves only its time. Other
   # things do too (a file a program writes there): built_from? tells them apart.
-  root = File.mtime(prj.root).to_i
+  root = File.mtime(prj.root).to_f
   need = root if root > need
   # The .rbs files seed the build from the directories the scan leaves out too.
   prj.seed_sigs.each do |p|
-    m = File.mtime(p).to_i
+    m = File.mtime(p).to_f
     need = m if m > need
   end
   # Declared native builds run first (vendor/ is excluded from the mtime
   # sweep, so a rebuilt artifact's own mtime is what re-triggers the link).
-  native = 0
+  native = 0.0
   prj.native_build_libs.split("\n").each do |l|
     next if l == ""
-    m = File.mtime(l).to_i
+    m = File.mtime(l).to_f
     native = m if m > native
   end
   need = native if native > need
@@ -2286,7 +2288,7 @@ def cmd_build(prj, targets, extra)
     entry = File.join(prj.root, "bin/#{t}.rb")
     inputs_stamp = File.join(bindir, ".#{t}.inputs")
     current = File.exist?(out) && extra == "" && had == mode
-    if current && File.mtime(out).to_i > need && loaded_older?(inputs_stamp, out)
+    if current && File.mtime(out).to_f > need && loaded_older?(inputs_stamp, out)
       puts "build #{t} (up to date)"
       next
     end
@@ -2390,25 +2392,25 @@ def cmd_test(prj, files, regen, extra)
   # its own test file and the files it require_relative's: an edit to one
   # test no longer rebuilds every other.
   need = inputs_mtime(prj, tests: false)
-  cm = File.exist?(spinel_bin) ? File.mtime(spinel_bin).to_i : 0
+  cm = File.exist?(spinel_bin) ? File.mtime(spinel_bin).to_f : 0.0
   need = cm if cm > need
   td = File.join(prj.root, "test")
   Dir.glob(File.join(td, "**", "*")).each do |f|
     next unless File.file?(f)
     next if File.dirname(f) == td && f.end_with?(".rb")
-    m = File.mtime(f).to_i
+    m = File.mtime(f).to_f
     need = m if m > need
   end
   test_need = lambda do |t|
     src = File.join(td, t)
     n = need
     next n unless File.file?(src)
-    m = File.mtime(src).to_i
+    m = File.mtime(src).to_f
     n = m if m > n
     File.read(src).scan(/require_relative\s*\(?\s*["']([^"']+)["']/).each do |(r)|
       dep = File.expand_path(r.end_with?(".rb") ? r : r + ".rb", td)
       next unless File.file?(dep)
-      m = File.mtime(dep).to_i
+      m = File.mtime(dep).to_f
       n = m if m > n
     end
     n
@@ -2416,7 +2418,7 @@ def cmd_test(prj, files, regen, extra)
   bins = tests.map { |t| File.join(tdir, t[0..-4]) }
   # A binary newer than its freshness bound is still valid -- reuse it (marked
   # "(cached)") and skip the dominant recompile cost.
-  cached = tests.map { |t| b = File.join(tdir, t[0..-4]); extra == "" && File.exist?(b) && File.mtime(b).to_i > test_need.call(t) }
+  cached = tests.map { |t| b = File.join(tdir, t[0..-4]); extra == "" && File.exist?(b) && File.mtime(b).to_f > test_need.call(t) }
   # Phase 1: compile every stale test in PARALLEL. cc is the whole cost (the
   # spinel frontend is ~1ms) and the files are independent, so hand the compile
   # commands to `xargs -P` and let it saturate the cores -- ~ncores faster than

@@ -1626,8 +1626,8 @@ find "$WORK/te-toolchain" -type f -exec touch -t 200001010000 {} +
 cd testedit
 mkdir -p test
 printf 'puts "ok"\n' > test/testedit_test.rb
-# (the freshness compares whole seconds: the first build in the second the
-# sources were written is stale by its own inputs)
+# (keep the first build after the files it reads, so its output is newer even
+# on a filesystem that stores only whole seconds)
 sleep 1.1
 "$TE_BIN/spin" build >/dev/null 2>&1 || fail "testedit: first build"
 sleep 1.1; touch test/testedit_test.rb
@@ -1712,6 +1712,42 @@ OUT=$(PATH="$WORK/te-path:$PATH" "$TE_BIN/spin" run 2>&1 | tail -1)
 sleep 1.1; touch gen/out.rb
 OUT=$(PATH="$WORK/te-path:$PATH" "$TE_BIN/spin" build 2>&1 | tail -1)
 case "$OUT" in *"(up to date)"*) ;; *) fail "testedit: carried C left alone rebuilt the executable: $OUT" ;; esac
+
+# --- subsecond mtime freshness: an output newer than its inputs within the
+# same integer second is fresh. The comparison used whole seconds, so build
+# output and inputs in one second tied and the next build rebuilt ------------
+cd "$WORK"
+"$TE_BIN/spin" new mtimefrac >/dev/null || fail "mtimefrac: new"
+cd mtimefrac
+"$TE_BIN/spin" build >/dev/null 2>&1 || fail "mtimefrac: initial build"
+sub=0
+ruby - <<'RB' || sub=$?
+require "find"
+t = 1_000_000_000
+base = Time.at(t, 100_000_000, :nsec)
+newer = Time.at(t, 500_000_000, :nsec)
+Find.find(".") do |p|
+  next if p == "."
+  rel = p.delete_prefix("./")
+  next if rel == "build" || rel.start_with?("build/")
+  File.utime(base, base, p)
+end
+File.utime(base, base, ".")
+bin = "build/bin/mtimefrac"
+src = "bin/mtimefrac.rb"
+File.utime(newer, newer, bin)
+mb = File.mtime(bin)
+ms = File.mtime(src)
+exit 2 unless mb.to_i == ms.to_i && mb.to_f > ms.to_f
+RB
+if [ "$sub" = 2 ]; then
+  echo "spin-e2e: mtimefrac skipped (filesystem stores only whole-second mtimes)"
+elif [ "$sub" != 0 ]; then
+  fail "mtimefrac: setting subsecond mtimes failed"
+else
+  OUT=$("$TE_BIN/spin" build 2>&1) || fail "mtimefrac: second build failed: $OUT"
+  case "$OUT" in *"(up to date)"*) ;; *) fail "mtimefrac: same-second newer binary rebuilt: $OUT" ;; esac
+fi
 
 # --- a locked commit is fetched alone, whichever object format it has ----------
 # `git fetch --depth 1` of a pinned commit needs a repository in the commit's

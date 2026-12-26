@@ -3651,13 +3651,14 @@ static BsuperArm cplan_super_instance_arm(Compiler *c, int id, const Scope *s, c
   }
   if (ci->is_struct && builtin_owner_kind(bowner) == BOWN_STRUCT && cplan_struct_conv_super(c, id, s, uname, ci->is_data))
     return BSUP_STRUCT_CONV;
-  /* Struct#[], #[]= and #==, with the arguments a call spells and the count each takes */
+  /* Struct#[], #[]=, #== and #eql?, with the arguments a call spells and the count each takes */
   if (ci->is_struct && builtin_owner_kind(bowner) == BOWN_STRUCT &&
       !(cplan_super_args_shape(c, id, s) & (SAS_SPLAT | SAS_KW | SAS_FWD | SAS_UNSPELLED))) {
     int sac = cplan_super_argc(c, id, s);
     if (!ci->is_data && sp_streq(uname, "[]") && sac == 1) return BSUP_STRUCT_AREF;
     if (!ci->is_data && sp_streq(uname, "[]=") && sac == 2) return BSUP_STRUCT_ASET;
     if (sp_streq(uname, "==") && sac == 1) return BSUP_STRUCT_EQ;
+    if (sp_streq(uname, "eql?") && sac == 1) return BSUP_STRUCT_EQL;
   }
   int bt_arg;
   if (is_backtick_name(uname) && an_super_backtick_shape(c, id, s, &bt_arg) >= 0) return BSUP_BACKTICK;
@@ -4404,6 +4405,13 @@ static void cplan_resolve_call(Compiler *c, int id, CallPlan *p, int flags) {
         p->chain = 1;
         return;
       }
+    }
+    /* (Object's method that yields, ahead of the class's own def: called as on any receiver, through its proc form,
+       which takes self boxed) */
+    int oc = mi >= 0 && c->scopes[mi].yields ? comp_core_class(c, CORE_OBJECT) : -1;
+    if (oc >= 0 && oc != cid && c->scopes[mi].class_id == oc) {
+      cplan_set(p, mi, oc, UC_REOPEN, CP_DIRECT);
+      return;
     }
     if (mi >= 0) {
       cplan_set(p, mi, cid, UC_INST, cplan_dispatch_form(c, id, cid, name, 1));
@@ -6652,7 +6660,8 @@ static int ct_pin_for(const Compiler *c, int id, const char *name) {
   return own && sp_streq(own, name) ? pin : -1;
 }
 /* ...the one of them for a receiver of class cls, where the call has a pin per class (a boxed receiver's Method
-   wrapper, bam_pin_class_arms): the pin to a method of a class cls is at or below, none for a class no pin is of */
+   wrapper, bam_pin_class_arms): the pin to a method of the nearest class cls is at or below, none for a class no pin
+   is of */
 static int ct_pin_for_cls(Compiler *c, int id, const char *name, int cls) {
   const struct VerPin *p = ct_pin_find(c, id);
   if (!p) return -1;
@@ -6663,9 +6672,12 @@ static int ct_pin_for_cls(Compiler *c, int id, const char *name, int cls) {
   const struct VerPin *lo = p, *hi = p, *end = c->ver_pins + c->nver_pins;
   while (lo > c->ver_pins && lo[-1].node == id) lo--;
   while (hi + 1 < end && hi[1].node == id) hi++;
-  for (const struct VerPin *q = lo; q <= hi; q++)
-    if (q->scope >= 0 && c->scopes[q->scope].class_id >= 0 && is_descendant(c, cls, c->scopes[q->scope].class_id)) return q->scope;
-  return -1;
+  int best = -1;
+  for (const struct VerPin *q = lo; q <= hi; q++) {
+    int pc = q->scope >= 0 ? c->scopes[q->scope].class_id : -1;
+    if (pc >= 0 && is_descendant(c, cls, pc) && (best < 0 || is_descendant(c, pc, c->scopes[best].class_id))) best = q->scope;
+  }
+  return best;
 }
 /* ...a pin of call id, of name, to a method of a class below cls on the side flags ask (CT_CMETHOD), which a lookup
    on cls's chain does not find: a blank slate's Kernel guard calls a subclass's own method_missing where self is of
@@ -15275,6 +15287,10 @@ static void ct_landing_classes(Compiler *c, int id, CtLanding at, const char *nm
     if (self_cls >= 0) {
       ct_class_and_descendants(c, id, nm, self_cls, 0, fn, arg);
       ct_class_and_descendants(c, id, nm, self_cls, CT_CMETHOD, fn, arg);
+      /* (self in a method every object has, Object's or Kernel's, is a value of any class) */
+      if (self_cls == oc || self_cls == comp_core_class(c, CORE_KERNEL) || self_cls == comp_core_class(c, CORE_BASIC_OBJECT) ||
+          (oc >= 0 && is_descendant(c, oc, self_cls)))
+        ct_landing_classes(c, id, (CtLanding){ CTL_ANY, -1, at.except, at.inst_only }, nm, fn, arg);
     }
     int iec = ie_class_of(c, id), pk[64], npk = ie_poly_classes_at(c, id, pk, 64);
     if (iec >= 0) ct_class_and_descendants(c, id, nm, iec, 0, fn, arg);
@@ -16467,12 +16483,28 @@ static int super_undefined(Compiler *c, int id, int par, const char *uname) {
   if (!s || s->def_node < 0 || !cplan_undef_stops(c, id, par, uname)) return 0;
   return undef_at_def(c, s->def_node, par, uname) || undef_every_span(c, id, par, uname);
 }
+/* Does class k's own def answer `name` wherever call id runs, though not at one point the record can name: the one
+   version k's chain holds in every state of the call's window (elab_call_span), or the chain's one version, a def that
+   has run wherever its class exists (elab_def_with_class), or before any code of the program's can have an instance of
+   k (elab_accessor_first)? */
+static int cplan_level_window(Compiler *c, int id, int k, const char *name) {
+  const LrDef *d = NULL;
+  int n = elab_call_span(c, id, k, name, 0, ct_after_point(c, id), NULL, &d, 1), first = 0, body = 0, late = 0;
+  if (n != 1 || !d) {
+    ElabVersion v[1];
+    d = ver_chain_count(c, k, 0, name, &first, &body, &late) == 1 && first && elab_chain_versions(c, k, 0, name, v, 1) == 1 &&
+        (elab_def_with_class(c, v[0].v->node) ||
+         (!v[0].v->may && v[0].v->kind == LR_DEF && elab_def_applied(c, v[0].v->node) && elab_accessor_first(c, v[0].v->node, name, k))) ? v[0].v : NULL;
+  }
+  return d && d->kind == LR_DEF && d->node >= 0 && d->node < c->node_cap && c->node_cbody[d->node] == k;
+}
 /* See call_plan.h. */
 int cplan_level_answers(Compiler *c, int id, int k, const char *name) {
   int own = ELAB_UNKNOWN;
   if (id >= 0) {
     int framed = elab_plan_enter(c, id);
     own = elab_call_own_method(c, id, k, name, 0, 0);
+    if (own == ELAB_UNKNOWN && cplan_level_window(c, id, k, name)) own = ELAB_YES;
     if (framed) elab_plan_leave(c);
   }
   if (own == ELAB_YES) return 1;
@@ -34955,6 +34987,21 @@ static void ver_need_hooks(Compiler *c, VerNeeds *o) {
       VerNeed w = { VER_ENTRY_CHAIN, k, 0, mi, 0, cn, 0, VF_NONE };
       if (!ver_need_has(c, o, w)) ver_need_add(o, w);
     }
+  /* (and the #to_a the shared switch of a boxed splat calls, cplan_to_a_hook: where each instance has one, and a
+     later version than the one its class starts with) */
+  for (int k = 0; k < c->nclasses; k++) {
+    if (comp_class_is_module(c, &c->classes[k]) || is_builtin_reopen(c->classes[k].name)) continue;
+    ElabVersion av[VER_MAX_ARMS];
+    int nv = hook_versions(c, k, "to_a", av, VER_MAX_ARMS), plain = nv >= 2 && nv <= VER_MAX_ARMS && !av[nv - 1].v->early;
+    for (int j = 0; plain && j < nv; j++) plain = av[j].v->kind != LR_UNDEF && av[j].v->kind != LR_REMOVE;
+    if (!plain || !elab_instance_has(c, k, "to_a")) continue;
+    unsigned fl = CT_METHODS | CT_SHARED;
+    MethodLookup ml = { .def_class = -1 };
+    int mi = ct_lookup(c, -1, k, "to_a", &fl, &ml);
+    if (mi < 0 || c->scopes[mi].mixin_guarded || !ct_versioned(c, mi, "to_a")) continue;
+    VerNeed w = { VER_ENTRY_CHAIN, k, 0, mi, 0, "to_a", 0, VF_NONE };
+    if (!ver_need_has(c, o, w)) ver_need_add(o, w);
+  }
   mtab_leave(c);
 }
 
@@ -36029,6 +36076,10 @@ static int ver_maker_entries(Compiler *c, unsigned char *capt) {
         int mi = cplan_cmethod_target(c, id, k, bs, CT_CAPTURE);
         if (mi >= 0 && c->scopes[mi].entry != ENTRY_NONE) capt[mi] = 1;
       }
+      int na = 0;
+      CplanClassArm *arms = bs ? cplan_capture_class_arms(c, id, bs, &na) : NULL;
+      for (int i = 0; i < na; i++) if (arms[i].kind == CP_CARM_ENTRY) capt[arms[i].mi] = 1;
+      free(arms);
       /* A saved Method may hold a subclass override. Its super_method
          copies the parent's entry tests without calling the entry. */
       if (!parents_read) continue;
@@ -39233,6 +39284,8 @@ CplanClassHook cplan_to_a_hook(Compiler *c, int host, int op, int cid, char *err
     mtab_enter(c);
     raw_mi = call_target(c, -1, cid, "to_a", CT_METHODS | CT_SHARED, &ml);
     mtab_leave(c);
+    int e = raw_mi >= 0 ? cplan_hook_entry(c, cid, "to_a", 0) : -1;   /* (the version that stands when the switch runs) */
+    if (e >= 0) raw_mi = e, ml.def_class = cid;
   }
   int mi = raw_mi;
   { int pfi = mi >= 0 ? scope_proc_form_of(c, mi) : -1; if (pfi >= 0) mi = pfi; }

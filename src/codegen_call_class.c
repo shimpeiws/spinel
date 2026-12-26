@@ -4513,7 +4513,7 @@ int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const c
   static int g_poly_new_instance_pass = 0;
   if (!g_poly_new_instance_pass && !poly_new_only_for(id) && recv >= 0 && sp_streq(name, "new") &&
       repr_of(c, recv).kind == RK_BOXED && repr_of(c, id).kind == RK_BOXED) {
-    int inst_new = 0;
+    int inst_new = comp_name_reader_any(c, "new");   /* (a Struct's member or an attr_reader of that name too) */
     for (int k = 0; k < c->nclasses && !inst_new; k++) inst_new = call_target(c, -1, k, "new", CT_OWN, NULL) >= 0;
     /* (a receiver with effects, `[Foo.new, 1][0].new`, runs once, into a temp the three reads below read) */
     int hoist = inst_new && subtree_has_side_effect(c, recv), th = hoist ? ++g_tmp : 0, hv = g_argov.n;

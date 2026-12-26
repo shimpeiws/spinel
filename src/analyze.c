@@ -1572,7 +1572,7 @@ static void cr_live_event(CrLive *lv, const CrRead *r) {
   }
 }
 
-/* The settled types read every method, reached or not: a parameter a call
+/* Inference reads every method, reached or not: a parameter a call
    in an unreached method binds (`Frag.matches?(Sel.new)` in a method nothing
    calls) carries its class into reached code, which then calls the class's
    methods directly. So reached code typed with an instance of a class opens
@@ -1616,11 +1616,14 @@ static void cr_live_super_class_escape(CrLive *lv, int d) {
   if (imi >= 0) cr_live_reach(lv, imi);
 }
 
-static void cr_live_scope(CrLive *lv, int s, char **calls, int ncalls) {
+static void cr_live_scope(CrLive *lv, int s, char **calls, int ncalls, int follow_types) {
   Compiler *c = lv->c;
   if (lv->all) return;
   for (int i = 0; i < lv->nreads[s]; i++) cr_live_event(lv, &lv->reads[s][i]);
-  if (lv->typed && s > 0) {
+  /* Waiting for settled types (lv->typed) can bring an each block into
+     reach after capture marking and yield lowering. Follow inferred
+     classes on both typed passes, but filter receivers only on the last. */
+  if (follow_types && s > 0) {
     cr_live_typed(lv, c->scopes[s].body);
     if (c->scopes[s].def_node >= 0) cr_live_typed(lv, nt_ref(c->nt, c->scopes[s].def_node, "parameters"));
   }
@@ -2505,7 +2508,7 @@ static void cr_drain_bfs(CrReachCtx *R) {
       if (t >= 0 && t < c->nscopes && c->scopes[t].is_proc_form && c->scopes[t].pf_source > 0 &&
           c->scopes[c->scopes[t].pf_source - 1].entry == ENTRY_DISPATCH) cr_mark_name(R, mn);
     }
-    cr_live_scope(&R->lv, s, R->scope_calls[s], R->sc_n[s]);
+    cr_live_scope(&R->lv, s, R->scope_calls[s], R->sc_n[s], R->typed);
   }
 }
 
@@ -11854,22 +11857,43 @@ static int bam_class_new(Compiler *c, int id, int recv, const char *sym) {
 
 /* Pin the body call (and its block lane's, bcall) of a boxed receiver's Method wrapper, made at site for sym, to the
    def each class of the program meets at the capture where that def is a version of the name (a later def or a
-   prepend gives the class another): the Method keeps the body it was taken from, as one of a single class's does */
+   prepend gives the class another): the Method keeps the body it was taken from, as one of a single class's does. A
+   pin serves the classes below its def's too, so a class of those with a method nearer than it is pinned to its own
+   (ct_pin_for_cls takes the nearest) */
 static void bam_pin_class_arms(Compiler *c, int site, const char *sym, int call, int bcall) {
-  int na = 0;
+  int na = 0, np = 0;
   CplanClassArm *arms = cplan_capture_class_arms(c, site, sym, &na);
-  for (int i = 0; i < na; i++) {
-    int mi = arms[i].mi, ci = mi >= 0 ? c->scopes[mi].class_id : -1;
-    if (arms[i].kind != CP_CARM_METHOD || ci < 0 || comp_class_is_module(c, &c->classes[ci]) ||
-        c->scopes[mi].is_cmethod || call_target(c, -1, arms[i].cls, sym, 0, NULL) == mi) continue;
-    int dup = 0;
-    for (int j = 0; j < i && !dup; j++) dup = arms[j].kind == CP_CARM_METHOD && arms[j].mi == mi;
-    if (dup) continue;
-    cplan_ver_pin(c, call, mi);
-    nt_node_set_int((NodeTable *)c->nt, call, "bam_cls_pins", 1);   /* (its pins are per class: ct_pin_for_cls) */
-    if (bcall >= 0) { cplan_ver_pin(c, bcall, mi); nt_node_set_int((NodeTable *)c->nt, bcall, "bam_cls_pins", 1); }
+  int *pin = na ? sp_xmalloc(sizeof *pin * (size_t)na) : NULL;
+  for (int nearer = 0; nearer < 2; nearer++) {
+    int above = np;
+    if (nearer && !above) break;
+    for (int i = 0; i < na; i++) {
+      int mi = arms[i].mi, ci = mi >= 0 ? c->scopes[mi].class_id : -1;
+      if (arms[i].kind != CP_CARM_METHOD || ci < 0 || comp_class_is_module(c, &c->classes[ci]) || c->scopes[mi].is_cmethod) continue;
+      int own = call_target(c, -1, arms[i].cls, sym, 0, NULL) == mi, need = nearer ? 0 : !own;
+      for (int j = 0; nearer && own && j < above && !need; j++) {
+        int pc = c->scopes[pin[j]].class_id;
+        need = pc != ci && is_descendant(c, ci, pc);
+      }
+      for (int j = 0; j < np && need; j++) need = pin[j] != mi;
+      if (!need) continue;
+      pin[np++] = mi;
+      cplan_ver_pin(c, call, mi);
+      nt_node_set_int((NodeTable *)c->nt, call, "bam_cls_pins", 1);   /* (its pins are per class: ct_pin_for_cls) */
+      if (bcall >= 0) { cplan_ver_pin(c, bcall, mi); nt_node_set_int((NodeTable *)c->nt, bcall, "bam_cls_pins", 1); }
+    }
   }
+  free(pin);
   free(arms);
+}
+
+/* `x.instance_of?(K)`, the test of a boxed capture's arm for class k (K): its reads of x are narrowed to k
+   (isa_guard_local), whatever is below k or mixed into it, as the arm binds a method k is known to have */
+static int bam_split_test(NodeTable *nt, int x, int k, const char *name) {
+  int t = te_call(nt, x, "instance_of?", te_args1(nt, te_class_test(nt, name)), -1);
+  nt_mark_builtin_call(nt, t);
+  nt_node_set_int(nt, t, "bam_split_cls", k + 1);
+  return t;
 }
 
 /* The receiver of a bound Method wrapper's body: `__bam_r`, or a boxed one's `__bam_r[0]` */
@@ -12697,7 +12721,8 @@ static int bam_resolve_object_recv(Compiler *c, int id, const char *bsm, BamPlan
 }
 
 /* Split a boxed-local `x.method(:sym)` across classes whose `sym` has multiple
-   versions so each arm captures the version live at the call site. */
+   versions (`if x.instance_of?(K) then x.method(:sym) ...`), so each arm
+   captures the version live at the call site. */
 static int bam_split_poly_versions(Compiler *c, int id, int recv, const char *sym, TyKind rt) {
   NodeTable *nt = (NodeTable *)c->nt;
   int bam_use = 0;
@@ -12709,7 +12734,8 @@ static int bam_split_poly_versions(Compiler *c, int id, int recv, const char *sy
   int vk[16], nvk = 0;
   for (int i = 0; ks && i < nk && nvk < 16; i++) {
     int k = ks[i];
-    if (k < 0 || k >= c->nclasses || !c->classes[k].name || comp_class_is_module(c, &c->classes[k])) continue;
+    if (k < 0 || k >= c->nclasses || !c->classes[k].name || comp_class_is_module(c, &c->classes[k]) ||
+        c->classes[k].is_builtin_const || c->classes[k].is_native_class || c->classes[k].ary_root > 0) continue;
     if (any_prepend < 0) any_prepend = bam_program_prepends(nt);
     if (bam_versions_of(c, k, sym, any_prepend)) vk[nvk++] = k;
   }
@@ -12735,7 +12761,7 @@ static int bam_split_poly_versions(Compiler *c, int id, int recv, const char *sy
     int arm = te_call(nt, rd2, "method", te_args1(nt, sy), -1);
     nt_node_set_int(nt, arm, "bam_typed_arm", 1);
     int ifn = nt_new_node(nt, "IfNode");
-    nt_node_set_ref(nt, ifn, "predicate", te_call(nt, rd, "is_a?", te_args1(nt, te_class_test(nt, c->classes[vk[i]].name)), -1));
+    nt_node_set_ref(nt, ifn, "predicate", bam_split_test(nt, rd, vk[i], c->classes[vk[i]].name));
     nt_node_set_ref(nt, ifn, "statements", bam_use == 2 ? bam_arm_stmts(nt, selv, i + 1, capv[i + 1], arm) : te_stmts1(nt, arm));
     nt_node_set_ref(nt, ifn, "subsequent", tail);
     if (i > 0) {
@@ -13195,22 +13221,21 @@ static int bam_synth_wrapper(Compiler *c, int id, const char *bsm, const char *w
 
 static int ts_arg_may_nil(Compiler *c, int a);
 /* A Method that may store an element of another kind (`a.method(:map!)`,
-   `a.method(:fill)`), taken on receiver `r`, a typed Array of kind `rt`. A
-   call in sight widens the receiver by what it stores (iwcu_method_sites);
+   `a.method(:fill)`), taken on receiver `r`, a typed Array of kind `rt` or a
+   box that may hold one (a row of a nested Array). A call in sight widens the
+   receiver by what it stores (iwcu_method_sites);
    one that is not, a held or passed Method's, stored into a converted copy
    or raised. The arrays `r` can be are built as the general Array, as for a
    parameter such a store is made through (widen_arg_array). push, << and
    []= of an Integer or String Array keep their typed adapters. Returns 1 on a
    change: the wrapper waits for the receiver's new type. */
-static int bam_widen_stored_array(Compiler *c, int id, int r, TyKind rt) {
+static int bam_widen_stored_array(Compiler *c, const char *sym, int r, TyKind rt) {
   static const char *const stores[] = { "map!", "collect!", "fill", "replace", "concat", "unshift", "prepend",
                                         "insert", "append", "<<", "push", "[]=", NULL };
-  if (rt != TY_INT_ARRAY && rt != TY_FLOAT_ARRAY && rt != TY_STR_ARRAY) return 0;
-  if (!sp_streq(nt_str(c->nt, id, "name"), "method")) return 0;
-  const char *sym = method_sym_arg(c, id);
+  if (rt != TY_INT_ARRAY && rt != TY_FLOAT_ARRAY && rt != TY_STR_ARRAY && rt != TY_POLY) return 0;
   if (!sym || (rt != TY_FLOAT_ARRAY && (sp_streq(sym, "push") || sp_streq(sym, "<<") || sp_streq(sym, "[]=")))) return 0;
   for (int k = 0; stores[k]; k++)
-    if (sp_streq(sym, stores[k])) return widen_arg_array(c, r);
+    if (sp_streq(sym, stores[k])) return rt == TY_POLY ? widen_boxed_arrays_of(c, r) : widen_arg_array(c, r);
   return 0;
 }
 /* Is the Method of capture id, on a container of type rt, unbound and bound again to a value of another type
@@ -13233,7 +13258,14 @@ static int desugar_builtin_method_obj(Compiler *c) {
   /* (repin wrappers made in an earlier round whose receiver type settled since) */
   for (int s = 0; s < c->nscopes; s++) {
     int dn = c->scopes[s].def_node, site = dn >= 0 ? (int)nt_int(c->nt, dn, "bam_site", 0) : 0;
-    if (site > 0 && bam_recv_wrapper(c, s)) rebound |= an_bam_repin_capture(c, site - 1);
+    if (site <= 0) continue;
+    /* (a row a block takes, `rows.each { |r| m = r.method(:map!); m.call(&:to_s) }`, is followed to its Arrays only
+       once the optimistic rounds settle, after its wrapper was made: asked again here, and the repin follows) */
+    int an = 0, r = nt_ref(c->nt, site - 1, "receiver");
+    const int *av = nt_call_args(c->nt, site - 1, &an);
+    if (!g_infer_optimistic && r >= 0 && an == 1)
+      rebound |= bam_widen_stored_array(c, nt_str(c->nt, av[0], "bam_sym"), r, infer_type(c, r));
+    if (bam_recv_wrapper(c, s)) rebound |= an_bam_repin_capture(c, site - 1);
   }
   static const char *const bnames[] = { "bind", "bind_call" };
   for (int b = 0; b < 2; b++)
@@ -13261,7 +13293,8 @@ static int desugar_builtin_method_obj(Compiler *c) {
   for (int q = 0; q < nmcalls; q++) {
     int id = mcalls[q], r = nt_kind(nt, id) == NK_CallNode ? nt_ref(nt, id, "receiver") : -1;
     rt_of[q] = bam_prescan_recv_type(c, id, r, &reader_of[q]);
-    if (r >= 0 && bam_widen_stored_array(c, id, r, rt_of[q])) { mcalls[q] = -1; changed = 1; }
+    if (r >= 0 && sp_streq(nt_str(nt, id, "name"), "method") &&
+        bam_widen_stored_array(c, method_sym_arg(c, id), r, rt_of[q])) { mcalls[q] = -1; changed = 1; }
   }
   for (int q = 0; q < nmcalls; q++) {
     int id = mcalls[q];
@@ -36756,20 +36789,30 @@ static char *pf_top_receiver_versions(Compiler *c, int n0) {
   /* (the names a top-level def yields under, any version of them: a call
      asks the plan only for one of those) */
   ANameHash yielding; memset(&yielding, 0, sizeof yielding);
+  /* (Object's own too: a class's calls ahead of its own def of the name run Object's, which no name finds there) */
+  int oc = comp_core_class(c, CORE_OBJECT);
+  ANameHash of_object; memset(&of_object, 0, sizeof of_object);
   for (int s = 1; s < n0; s++) {
     const Scope *sc = &c->scopes[s];
-    if (sc->class_id < 0 && !sc->is_cmethod && sc->yields && sc->name) anh_add(&yielding, sc->name);
+    if (sc->is_cmethod || !sc->yields || !sc->name) continue;
+    if (sc->class_id < 0) anh_add(&yielding, sc->name);
+    else if (sc->class_id == oc) anh_add(&of_object, sc->name);
   }
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
     const char *name = nt_str(nt, id, "name");
     int recv = nt_ref(nt, id, "receiver");
     if (!name || recv < 0 || nt_kind(nt, recv) == NK_SelfNode) continue;
+    if (anh_has(&of_object, name) && ty_is_object(infer_type(c, recv))) {
+      const CallPlan p = cplan_user_fresh(c, id);
+      if (p.mi >= 0 && p.mi < n0 && p.via == UC_REOPEN && c->scopes[p.mi].class_id == oc) mark[p.mi] = 1;
+    }
     int tm = call_target(c, -1, -1, name, CT_TOP, NULL);
     if (tm < 0 || !c->scopes[tm].name || !anh_has(&yielding, c->scopes[tm].name)) continue;
     const CallPlan p = cplan_user_fresh(c, id);
     if (p.mi >= 0 && p.mi < n0 && cplan_root_reopen_call(c, id, &p) && c->scopes[p.mi].class_id < 0) mark[p.mi] = 1;
   }
   anh_free(&yielding);
+  anh_free(&of_object);
   return mark;
 }
 /* The yielding versions an arm of a version entry calls, marked in a table
@@ -37430,7 +37473,7 @@ int make_yield_proc_forms(Compiler *c) {
                     (s < n0 && entry_arms[s]);
     /* (whether a caller other than the unspliced call of blk_captured may run the clone) */
     int other_caller = src->class_id < 0 || shadow_clone || exc_init || exc_reopen || display || conv || exc_text || hook ||
-                       case_eqq || init_version || entry_arm ||
+                       case_eqq || init_version || entry_arm || top_bound ||
                        pf_wanted(c, bsym ? bsym : comp_scope_user_name(src), src) || pf_alias_wanted(c, src) ||
                        pf_in_class_dispatch(c, src) || (src->ctor_cycle && ctor_graph_init(c, s)) ||
                        pf_cmethod_super_wanted(c, s);
@@ -37452,7 +37495,10 @@ int make_yield_proc_forms(Compiler *c) {
        unspliced (a boxed receiver's dispatch arm) passes its block on to
        the version current at the call, as the spliced entry does */
     int own_entry = src->entry == ENTRY_DISPATCH && pf_entry_plain_params(nt, src->def_node);
-    if (named != s && !own_entry && !init_version && !top_bound && !entry_arm && !case_eqq && !obj_version) {
+    /* (and a version a later def replaces, which a call bound by its version runs: a boxed receiver's arm passes it the
+       block as a proc, and the clone of the name is another version's; an initialize's are init_version's) */
+    int bound_version = src->replaced && other_caller && src->class_id >= 0 && !is_initialize_name(src->name);
+    if (named != s && !own_entry && !init_version && !top_bound && !entry_arm && !case_eqq && !obj_version && !bound_version) {
       src->pf_by_name = 1;
       continue;
     }
@@ -43540,7 +43586,7 @@ static int wnh_call_target(Compiler *c, int call) {
 }
 /* Can value v be a nil the program writes: a nil leaf of it, a call of a
    method that has a path answering nil, a local one of whose writes is such a
-   value, or a parameter a call passes one? What only a builtin may answer (an
+   value, or a parameter a call or a yield passes one? What only a builtin may answer (an
    element read past the end) says no: a Hash is not boxed for that. Asked
    before the nil marks settle.
    The methods (by scope) and the locals already walked are not walked again,
@@ -43549,6 +43595,10 @@ static int wnh_call_target(Compiler *c, int call) {
 typedef struct { Compiler *c; unsigned char *mseen; LocalVar **lseen; int nl, lcap; } NilKeyWalk;
 enum { NIL_KEY_VP = VPS_ALL | VP_AND_LEFT | VP_WRITES };
 static int nil_key_leaf(const VpLeaf *leaf, void *ud);
+/* A value a yield, a block's call or a Proc's binds a block parameter to. */
+static int nil_key_bound(Compiler *c, int v, int how, void *ctx) {
+  return how == BV_WHOLE && v >= 0 && for_each_value_position(c->nt, v, NIL_KEY_VP, nil_key_leaf, ctx);
+}
 static int nil_key_method(NilKeyWalk *k, int mi) {
   Compiler *c = k->c;
   const NodeTable *nt = c->nt;
@@ -43620,6 +43670,7 @@ static int nil_key_local(NilKeyWalk *k, Scope *s, const char *nm, LocalVar *lv) 
     if ((nt_kind(nt, w) == NK_LocalVariableWriteNode || nt_kind(nt, w) == NK_LocalVariableOrWriteNode ||
          nt_kind(nt, w) == NK_LocalVariableAndWriteNode) && comp_scope_of(c, w) == s && sp_streq(nt_str(nt, w, "name"), nm) &&
         for_each_value_position(nt, w, NIL_KEY_VP, nil_key_leaf, k)) return 1;
+  if (lv->is_block_param && block_param_index_values(c, s, nm, 0, ELEM_ANY, nil_key_bound, k)) return 1;
   if (!lv->is_param || !s->name) return 0;
   int pi = 0;
   while (pi < s->nparams && !(s->pnames[pi] && sp_streq(s->pnames[pi], nm))) pi++;
@@ -43656,11 +43707,10 @@ static int nil_key_leaf(const VpLeaf *leaf, void *ud) {
   const char *nm = nt_str(nt, v, "name");
   Scope *s = nm ? comp_scope_of(c, v) : NULL;
   LocalVar *lv = s ? scope_local(s, nm) : NULL;
-  if (!lv || lv->is_block_param) return 0;
-  if (nn_read_nonnil(c, v)) return 0;   /* (one a guard cleared) */
+  if (!lv || nn_read_nonnil(c, v)) return 0;   /* (one a guard cleared) */
   return nil_key_local(k, s, nm, lv);
 }
-/* A store whose Integer or Float key can be a nil the program writes, into a
+/* A store whose Integer, Float or String key can be a nil the program writes, into a
    Hash typed by that key: the Hash is one that holds a nil key, wherever it is
    built. widen_nullable_keyed_hash_literals does this for a local that stays
    in its method, after the types; a Hash an instance variable, a parameter or
@@ -43681,7 +43731,7 @@ static int widen_nil_keyed_stores(Compiler *c) {
       }
       int r = nt_ref(nt, id, "receiver");
       TyKind ht = r >= 0 ? infer_type(c, r) : TY_UNKNOWN;
-      if (!ty_is_hash(ht) || !ty_is_int_or_float(ty_hash_key(ht))) continue;
+      if (!ty_is_hash(ht) || (!ty_is_int_or_float(ty_hash_key(ht)) && ty_hash_key(ht) != TY_STRING)) continue;
       int an; const int *av = nt_call_args(nt, id, &an);
       if (an != (q == 0 ? 2 : 1)) continue;
       if (!for_each_value_position(nt, av[0], NIL_KEY_VP, nil_key_leaf, &k)) continue;

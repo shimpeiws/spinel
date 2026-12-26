@@ -146,6 +146,7 @@ typedef enum {
   BSUP_STRUCT_AREF,   /* Struct#[]: the member the key resolves to */
   BSUP_STRUCT_ASET,   /* Struct#[]=: the member the key resolves to takes the value */
   BSUP_STRUCT_EQ,     /* Struct#== and Data#==: an object of the same class whose members are == */
+  BSUP_STRUCT_EQL,    /* Struct#eql? and Data#eql?: an object of the same class whose members are eql? */
   BSUP_COMP_CLAMP,    /* Comparable#clamp */
   BSUP_COMP_BETWEEN,  /* Comparable#between? */
   BSUP_COMP_OP,       /* Comparable#==, <, <=, > and >= */

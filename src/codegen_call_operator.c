@@ -89,6 +89,12 @@ static const PolyBinOp *find_poly_binop(const char *op) {
   return NULL;
 }
 
+/* Does the arithmetic operator op on a boxed receiver answer a box (sp_poly_add and its kin)? */
+int poly_binop_answers_boxed(const char *op) {
+  const PolyBinOp *bo = find_poly_binop(op);
+  return bo && (bo->flags & PBO_REOPEN);
+}
+
 /* ---- nil out of band: an emitter whose C result is an sp_oint / sp_ofloat
    leaves it bare when the node is one (node_is_oint: the dispatcher's
    consumer takes the oint) and otherwise reads it as the plain scalar through
@@ -283,7 +289,7 @@ static int emit_nil_aware_num_eq(Compiler *c, int id, const char *name, int recv
   if (recv < 0 || argc != 1 || !is_eq_or_ne(name)) return 0;
   if (!oint_kind(rt)) return 0;
   /* (a `!=` whose receiver's class the program gives an == is that ==, negated: emit_case_eq_call's arm) */
-  if (name[0] == '!' && prim_reopened_eq(c, rt, id)) return 0;
+  if (name[0] == '!' && ne_negates_reopened_eq(c, id, recv, rt)) return 0;
   Repr ar = repr_of(c, argv[0]);
   TyKind at = ar.as_ty;
   int a_num = oint_kind(at), a_poly = ar.kind == RK_BOXED || at == TY_UNKNOWN;
@@ -605,7 +611,7 @@ static int kind_query_overridden(Compiler *c, int id, const char *name) {
    the dispatch's arms reach it, and answer every other value with the
    builtin test -- by emitting this same call again as its builtin arm
    (g_pd_skip), which the tests below are then for. */
-static int kind_query_to_dispatch(Compiler *c, int id, const char *name, TyKind rt) {
+int kind_query_to_dispatch(Compiler *c, int id, const char *name, TyKind rt) {
   return rt == TY_POLY && g_arm.pd_skip != id && kind_query_overridden(c, id, name);
 }
 
@@ -1140,6 +1146,16 @@ static int emit_spaceship_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
   TyKind lrt = ty_is_untyped(rt) ? rvty : rt;
   Repr latr = repr_of(c, argv[0]);
   TyKind lat = latr.as_ty;
+  if (lat == TY_NIL && latr.kind != RK_BOXED && bigint_node_may_nil(c, recv)) {
+    /* (a Bignum's NULL is nil too, and nil <=> nil is 0) */
+    int tr = ++g_tmp;
+    oint_unwrap_open(c, id, TY_INT, b);
+    buf_printf(b, "({ sp_Bigint *_t%d = ", tr); emit_expr(c, recv, b);
+    buf_puts(b, "; (void)("); emit_expr(c, argv[0], b);
+    buf_printf(b, "); _t%d ? sp_oint_nil() : sp_oint_of(0); })", tr);
+    oint_unwrap_close(c, id, b);
+    return 1;
+  }
   /* NULL in a String slot is nil, including nil <=> nil == 0. */
   if (lrt == TY_STRING && (lat == TY_STRING || lat == TY_NIL) &&
       !(nt_kind(nt, recv) == NK_StringNode && nt_kind(nt, argv[0]) == NK_StringNode)) {
@@ -1707,6 +1723,8 @@ static int emit_rel_cmp_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
       free(selfb.p);
       return 1;
     }
+    /* (a subclass's own operator may answer: the value was typed as what the run's dispatch gives) */
+    if (repr_of(c, id).kind == RK_BOXED && emit_subclass_dispatch(c, id, recv, rt, name, b)) return 1;
     if (class_is_comparable(c, cid)) {
       if (cplan_implied_target(c, id, recv, cid, "<=>", 0, NULL) >= 0) {
         if (user_cmp_invalid_ret(c, id, recv, cid) != TY_UNKNOWN)
@@ -1911,7 +1929,7 @@ static int emit_kind_query_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
   if (ty_is_object(rt) && !is_instance_of_query(name)) {
     const char *acn = nt_kind(nt, argv[0]) == NK_ConstantReadNode
                         ? key_name(c, argv[0]) : NULL;
-    if (acn && is_object_root(acn)) {
+    if (acn && is_object_root(acn) && !(sp_streq(acn, "Object") && class_is_blank_slate(c, ty_object_class(rt)))) {
       buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), 1)");
       return 1;
     }

@@ -456,12 +456,16 @@ static const BuiltinOp bop_rows[] = {
     "sp_to_h_pair_chk($b0)", 0, 0, BOPF_INTERNAL },
   { BOP_KERNEL, "__enum_sum_result", 1, 1, BF_NONE, TY_POLY, BOPE_TEMPLATE,
     "sp_enum_sum_result($b0)", 0, 0, BOPF_INTERNAL },
+  { BOP_KERNEL, "__int_range_p", 1, 1, BF_NONE, TY_BOOL, BOPE_TEMPLATE,
+    "({ sp_RbVal _irv = $b0; _irv.tag == SP_TAG_OBJ && _irv.cls_id == SP_BUILTIN_RANGE && _irv.v.p; })", 0, 0, BOPF_INTERNAL },
+  { BOP_KERNEL, "__range_of", 1, 1, BF_NONE, TY_RANGE, BOPE_TEMPLATE,
+    "sp_poly_range_recv($b0, \"each\")", 0, 0, BOPF_INTERNAL },
   { BOP_KERNEL, "__range_sum_walk", 1, 1, BF_NONE, TY_BOOL, BOPE_TEMPLATE,
     "sp_range_sum_walk($e0)", 0, 0, BOPF_INTERNAL },
   { BOP_KERNEL, "__range_min_count", 2, 2, BF_NONE, TY_INT, BOPE_TEMPLATE,
     "({ sp_range_min_check($e0); sp_range_first_count($i1); })", 0, 0, BOPF_INTERNAL },
   { BOP_KERNEL, "__range_first_count", 2, 2, BF_NONE, TY_INT, BOPE_TEMPLATE,
-    "({ sp_range_first_check($e0); sp_range_first_count($i1); })", 0, 0, BOPF_INTERNAL },
+    "({ sp_range_first_check_any($e0); sp_range_first_count($i1); })", 0, 0, BOPF_INTERNAL },
   /* (a define_method block's keywords, bound from its **rest: dm_block_keywords_to_rest) */
   { BOP_KERNEL, "__kw_verify", 4, 4, BF_NONE, TY_VOID, BOPE_TEMPLATE,
     "sp_kwargs_verify_names($b0, $s1, $s2, $i3)", 0, 0, BOPF_INTERNAL },
@@ -1078,22 +1082,22 @@ static const BuiltinOp bop_rows[] = {
     "({ sp_RbVal _t$t = sp_box_complex($r); SP_GC_ROOT_RBVAL(_t$t); sp_RbVal _t$u = $b0; SP_GC_ROOT_RBVAL(_t$u);"
     " (sp_PolyArray *)sp_poly_coerce(_t$t, _t$u).v.p; })" },
   /* == against a non-numeric value is always false (!= true); the operand
-     still evaluates for its side effects (#2557). A boxed operand is a
-     number or not at run time: one that is no number is unequal, where
-     the conversion to Float raised. */
+     still evaluates for its side effects (#2557). A boxed operand is
+     a number or not at run time: one that is no number is unequal, unless
+     it is a program's object or a rescued exception whose == says so. */
   { TY_COMPLEX, "==",          1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; sp_RbVal _t$u = $b0; SP_GC_ROOT_RBVAL(_t$u); sp_poly_tower_p(_t$u) && sp_poly_eq(sp_box_complex(_t$t), _t$u); })", BOP_K(TY_POLY) },
+    "({ sp_Complex _t$t = $r; sp_RbVal _t$u = $b0; SP_GC_ROOT_RBVAL(_t$u); sp_poly_eq(sp_box_complex(_t$t), _t$u); })", BOP_K(TY_POLY) | BOP_K(TY_EXCEPTION) },
   { TY_COMPLEX, "==",          1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "(sp_complex_eq($r, $c0))", CX_NUM },
   { TY_COMPLEX, "==",          1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "((void)($r), (void)($b0), 0)" },
   { TY_COMPLEX, "==",          0, 127, BF_ANY, TY_BOOL,       BOPE_NONE },
   /* Complex#=== is Kernel#===, which is #== */
   { TY_COMPLEX, "===",         1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; sp_RbVal _t$u = $b0; SP_GC_ROOT_RBVAL(_t$u); sp_poly_tower_p(_t$u) && sp_poly_eq(sp_box_complex(_t$t), _t$u); })", BOP_K(TY_POLY) },
+    "({ sp_Complex _t$t = $r; sp_RbVal _t$u = $b0; SP_GC_ROOT_RBVAL(_t$u); sp_poly_eq(sp_box_complex(_t$t), _t$u); })", BOP_K(TY_POLY) | BOP_K(TY_EXCEPTION) },
   { TY_COMPLEX, "===",         1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "(sp_complex_eq($r, $c0))", CX_NUM },
   { TY_COMPLEX, "===",         1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "((void)($r), (void)($b0), 0)" },
   { TY_COMPLEX, "===",         0, 127, BF_ANY, TY_BOOL,       BOPE_NONE },
   { TY_COMPLEX, "!=",          1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; sp_RbVal _t$u = $b0; SP_GC_ROOT_RBVAL(_t$u); !(sp_poly_tower_p(_t$u) && sp_poly_eq(sp_box_complex(_t$t), _t$u)); })", BOP_K(TY_POLY) },
+    "({ sp_Complex _t$t = $r; sp_RbVal _t$u = $b0; SP_GC_ROOT_RBVAL(_t$u); !sp_poly_eq(sp_box_complex(_t$t), _t$u); })", BOP_K(TY_POLY) | BOP_K(TY_EXCEPTION) },
   { TY_COMPLEX, "!=",          1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "(!sp_complex_eq($r, $c0))", CX_NUM },
   { TY_COMPLEX, "!=",          1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "((void)($r), (void)($b0), 1)" },
   { TY_COMPLEX, "!=",          0, 127, BF_ANY, TY_BOOL,       BOPE_NONE },
@@ -1405,6 +1409,7 @@ static const BuiltinOp bop_rows[] = {
      remain value fields. Zero is the frozen state of a fresh constructor.
      Stage 1 sits at the Object freeze/copy protocol, before its identity arm. */
   { TY_RANGE, "to_h", 0, 0, BF_NONE, TY_POLY, BOPE_TEMPLATE, "sp_poly_to_h_m(sp_box_range($r))", 0, 0, 0, 1 },   /* {} or a TypeError: no Integer is a pair */
+  { TY_RANGE, "bsearch", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_range_bsearch_enum(sp_box_range($r))", 0, 0, 0, 1 },
   { TY_RANGE, "frozen?", 0, 0, BF_ANY, TY_BOOL, BOPE_TEMPLATE, "!($r).unfrozen", 0, 0, 0, 1 },
   { TY_RANGE, "dup", 0, 0, BF_ANY, TY_RANGE, BOPE_TEMPLATE, "({ sp_Range _t$t = $r; _t$t.unfrozen = 1; _t$t; })", 0, 0, 0, 1 },
   { TY_RANGE, "clone", 0, 0, BF_ANY, TY_RANGE, BOPE_TEMPLATE, "$r", 0, 0, BOPF_KEYWORDS, 1 },
@@ -1720,6 +1725,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_FLOAT_RANGE, "step",             0, 127, BF_REQUIRED, TY_FLOAT_RANGE, BOPE_NONE },  /* with a block: the receiver, as CRuby */
   { TY_FLOAT_RANGE, "step",             0, 127, BF_ANY,      TY_FLOAT_ARRAY, BOPE_NONE },
   { TY_FLOAT_RANGE, "bsearch",          0, 127, BF_REQUIRED, TY_FLOAT,       BOPE_NONE },
+  { TY_FLOAT_RANGE, "bsearch",          0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_range_bsearch_enum(sp_box_frange($r))" },
   { TY_FLOAT_RANGE, "class",            0, 127, BF_ANY,      TY_CLASS,       BOPE_NONE },
   { TY_FLOAT_RANGE, "freeze",           0, 127, BF_ANY,      TY_FLOAT_RANGE, BOPE_NONE },
   { TY_FLOAT_RANGE, "itself",           0, 127, BF_ANY,      TY_FLOAT_RANGE, BOPE_NONE },
@@ -1864,10 +1870,21 @@ static const BuiltinOp bop_rows[] = {
   { TY_ENUMERATOR, "map",             0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"map\"))", 0 },
   { TY_ENUMERATOR, "collect",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"collect\"))", 0 },
   { TY_ENUMERATOR, "sort_by",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"sort_by\"))", 0 },
-  /* ...and a blockless search, whose Enumerator has no size (sp_enum_meth_sizeless) */
-  { TY_ENUMERATOR, "find",            0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"find\"))", 0 },
-  { TY_ENUMERATOR, "detect",          0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"detect\"))", 0 },
-  { TY_ENUMERATOR, "take_while",      0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"take_while\"))", 0 },
+  /* (a blockless search has no size: sp_enum_meth_sizeless) */
+  { TY_ENUMERATOR, "find",           0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"find\"))", 0 },
+  { TY_ENUMERATOR, "detect",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"detect\"))", 0 },
+  { TY_ENUMERATOR, "find_index",     0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"find_index\"))", 0 },
+  { TY_ENUMERATOR, "take_while",     0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"take_while\"))", 0 },
+  { TY_ENUMERATOR, "drop_while",     0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"drop_while\"))", 0 },
+  { TY_ENUMERATOR, "group_by",       0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"group_by\"))", 0 },
+  { TY_ENUMERATOR, "partition",      0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"partition\"))", 0 },
+  { TY_ENUMERATOR, "min_by",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"min_by\"))", 0 },
+  { TY_ENUMERATOR, "max_by",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"max_by\"))", 0 },
+  { TY_ENUMERATOR, "minmax_by",      0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"minmax_by\"))", 0 },
+  { TY_ENUMERATOR, "flat_map",       0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"flat_map\"))", 0 },
+  { TY_ENUMERATOR, "collect_concat", 0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"collect_concat\"))", 0 },
+  { TY_ENUMERATOR, "each_entry",      0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"each_entry\"))", 0 },
+  { TY_ENUMERATOR, "filter_map",     0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"filter_map\"))", 0 },
   { TY_ENUMERATOR, "reject",          0,   0, BF_REQUIRED, TY_POLY_ARRAY,  BOPE_NONE },
   { TY_ENUMERATOR, "select",          0,   0, BF_REQUIRED, TY_POLY_ARRAY,  BOPE_NONE },
   { TY_ENUMERATOR, "filter",          0,   0, BF_REQUIRED, TY_POLY_ARRAY,  BOPE_NONE },

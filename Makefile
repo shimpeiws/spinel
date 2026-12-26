@@ -169,7 +169,9 @@ endif
 endif
 BUNDLED_NATIVE_OBJS = packages/json/sp_json.o packages/stringio/sp_stringio.o packages/strscan/sp_strscan.o packages/base64/sp_base64.o packages/tmpdir/sp_tmpdir.o packages/etc/sp_etc.o packages/syslog/sp_syslog.o packages/fcntl/sp_fcntl.o packages/rbconfig/sp_rbconfig.o packages/zlib/sp_zlib.o packages/pty/sp_pty.o
 ifeq ($(OPENSSL_AVAILABLE),yes)
-BUNDLED_NATIVE_OBJS += packages/openssl/sp_openssl.o
+# (the libcrypto half and the libssl half, which a program links only when it
+# calls into it: see native_module_on_call in src/codegen.c)
+BUNDLED_NATIVE_OBJS += packages/openssl/sp_openssl.o packages/openssl/sp_openssl_ssl.o
 endif
 # Only the OpenSSL path above is recorded in the compiler. A build of
 # bin/spinel alone needs neither the ffi package nor the sqlite3 extension.
@@ -856,6 +858,19 @@ packages/$(1)/sp_$(1)_mt.o: packages/$(1)/sp_$(1).c $$(wildcard packages/$(1)/*.
 	$$(CC) -c $$(COPT) -Wno-all $$(SEC_FLAGS) $$(RT_WERROR) $$(PKG_MT_FLAGS) $$(PKG_CPPFLAGS_$(1)) -Ilib -Ipackages/$(1) $$< -o $$@
 endef
 $(foreach p,$(PKG_NATIVE_PKGS),$(eval $(call PKG_OBJ_RULES,$(p))))
+# A package's further C file, packages/<p>/sp_<p>_<part>.c, built the same
+# four ways as the package's own (openssl's libssl half, sp_openssl_ssl.c)
+define PKG_PART_RULES
+packages/$(1)/sp_$(1)_$(2).o: packages/$(1)/sp_$(1)_$(2).c $$(wildcard packages/$(1)/*.h) $$(PKG_NATIVE_HDRS)
+	$$(CC) -c $$(COPT) -Wno-all $$(SEC_FLAGS) $$(RT_WERROR) $$(PKG_CPPFLAGS_$(1)) -Ilib -Ipackages/$(1) $$< -o $$@
+packages/$(1)/sp_$(1)_$(2)_mt.o: packages/$(1)/sp_$(1)_$(2).c $$(wildcard packages/$(1)/*.h) $$(PKG_NATIVE_HDRS)
+	$$(CC) -c $$(COPT) -Wno-all $$(SEC_FLAGS) $$(RT_WERROR) $$(PKG_MT_FLAGS) $$(PKG_CPPFLAGS_$(1)) -Ilib -Ipackages/$(1) $$< -o $$@
+packages/$(1)/sp_$(1)_$(2)_pic.o: packages/$(1)/sp_$(1)_$(2).c $$(wildcard packages/$(1)/*.h) $$(PKG_NATIVE_HDRS)
+	$$(CC) -c $$(COPT) -Wno-all $$(SEC_FLAGS) $$(RT_WERROR) $$(PIC_DEF) $$(PKG_CPPFLAGS_$(1)) -Ilib -Ipackages/$(1) $$< -o $$@
+packages/$(1)/sp_$(1)_$(2)_mt_pic.o: packages/$(1)/sp_$(1)_$(2).c $$(wildcard packages/$(1)/*.h) $$(PKG_NATIVE_HDRS)
+	$$(CC) -c $$(COPT) -Wno-all $$(SEC_FLAGS) $$(RT_WERROR) $$(MT_PIC_DEF) $$(PKG_CPPFLAGS_$(1)) -Ilib -Ipackages/$(1) $$< -o $$@
+endef
+$(eval $(call PKG_PART_RULES,openssl,ssl))
 
 build/sp_cold.o: lib/sp_cold.c | lib/spinel_rt_responds_generated.h
 	@mkdir -p build
@@ -1065,7 +1080,7 @@ packages/$(1)/sp_$(1)_pic.o: packages/$(1)/sp_$(1).c $$(wildcard packages/$(1)/*
 packages/$(1)/sp_$(1)_mt_pic.o: packages/$(1)/sp_$(1).c $$(wildcard packages/$(1)/*.h) $$(PKG_NATIVE_HDRS)
 	$$(CC) -c $$(COPT) -Wno-all $$(SEC_FLAGS) $$(RT_WERROR) $$(MT_PIC_DEF) $$(PKG_CPPFLAGS_$(1)) -Ilib -Ipackages/$(1) $$< -o $$@
 endef
-$(foreach p,$(patsubst packages/%/,%,$(dir $(BUNDLED_NATIVE_OBJS))),$(eval $(call PKG_PIC_RULES,$(p))))
+$(foreach p,$(sort $(patsubst packages/%/,%,$(dir $(BUNDLED_NATIVE_OBJS)))),$(eval $(call PKG_PIC_RULES,$(p))))
 BUNDLED_NATIVE_PIC_OBJS = $(BUNDLED_NATIVE_OBJS:.o=_pic.o)
 BUNDLED_NATIVE_MT_PIC_OBJS = $(BUNDLED_NATIVE_OBJS:.o=_mt_pic.o)
 
@@ -1195,11 +1210,13 @@ tools: $(TOOL_BINS) bin/spin
 # it, with the Ruby libraries of IRB, and links it beside the compiler. No
 # other target builds it. The build needs a ruby and libffi, and the
 # libraries come from rubygems.org the first time (fluxpinel/README.md,
-# Build from a checkout).
+# Build from a checkout). SPINEL is Fluxpinel's name for this checkout and
+# this Makefile's for bin/spinel; with a SPINEL in the environment, make
+# passed it on with this Makefile's value, so it is given here.
 .PHONY: fluxpinel
 fluxpinel: all
-	+$(MAKE) -C fluxpinel libs
-	+$(MAKE) -C fluxpinel all
+	+$(MAKE) -C fluxpinel libs SPINEL=$(CURDIR)
+	+$(MAKE) -C fluxpinel all SPINEL=$(CURDIR)
 	ln -sf ../fluxpinel/build/fluxpinel bin/fluxpinel
 
 # spin: the project tool (self-hosted; see docs/spin.md). Stages the RBS
@@ -1377,6 +1394,8 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	$(SPINEL) test/obj_array_walk_late_typed_param.rb -c --no-line-map -o "$$tmp/oawl.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (obj_array_walk_late_typed_param: -c)"; ok=0; }; \
 	! grep -q 'sp_brk_push' "$$tmp/oawl.c" || { echo "infer-test: FAIL (an object Array a walk on a late-typed parameter fills took its each_with_index onto the Enumerable copy with a setjmp scope: the walk's block value counted as read while the parameter was untyped)"; ok=0; }; \
 	$(SPINEL) --int-overflow=promote test/obj_array_tail_dropped.rb -c --no-line-map -o "$$tmp/oatdp.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (obj_array_tail_dropped under --int-overflow=promote: a walk on a boxed Integer parameter boxed its Array in the last round, and the each_with_index lowered onto the copy then failed)"; ok=0; }; \
+	$(SPINEL) test/yield_write_value_kept.rb -c --no-line-map -o "$$tmp/ywvk.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (yield_write_value_kept: -c)"; ok=0; }; \
+	for v in ta ba ca; do grep -Eq "sp_PolyArray \* lv_$$v( |;)" "$$tmp/ywvk.c" || { echo "infer-test: FAIL (a yield stored in a local whose value is consumed by an implicit read, a captured read, or an assignment expression still narrowed its array: lv_$$v)"; ok=0; }; done; \
 	$(SPINEL) test/ivar_never_set_reads_nil.rb -c --no-line-map -o "$$tmp/insn.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (ivar_never_set_reads_nil: -c)"; ok=0; }; \
 	awk '/^struct sp_Board_s \{/,/^\}/' "$$tmp/insn.c" | grep -Fq 'sp_int iv_size;' && grep -Eq '^static (inline SP_ALWAYS_INLINE )?void sp_Game_initialize\(sp_Game \*self, sp_oint lv_size' "$$tmp/insn.c" && grep -q 'sp_int sp_Game_limit(sp_Game \*self)' "$$tmp/insn.c" || { echo "infer-test: FAIL (an ivar nothing sets read untyped and boxed what it reached)"; ok=0; }; \
 	$(SPINEL) test/infer/object_array_unnamed_method.rb -c --no-line-map -o "$$tmp/oau.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (compile object_array_unnamed_method)"; exit 1; }; \
@@ -1398,10 +1417,14 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	grep -q 'static sp_PointValue sp_PointValue_new(' "$$tmp/oir.c" && ! grep -q 'iv_unused;' "$$tmp/oir.c" || { echo "infer-test: FAIL (an Object setter changes unrelated layouts)"; ok=0; }; \
 	$(SPINEL) test/string_unpack_int_array.rb -c --no-line-map -o "$$tmp/sui.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (string_unpack_int_array: -c)"; ok=0; }; \
 	grep -Fq 'static inline sp_int sp_rb_sum(' "$$tmp/sui.c" || { echo "infer-test: FAIL (a sum over unpack(\"V*\") kept the words boxed)"; ok=0; }; \
+	$(SPINEL) test/yield_sites_agree_unboxed.rb -c --no-line-map -o "$$tmp/ysa.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (compile yield_sites_agree_unboxed)"; ok=0; }; \
+	grep -Fq 'static inline sp_int sp_rb_last_of(' "$$tmp/ysa.c" && grep -Fq 'static inline sp_int sp_Tree___enum_s_inject(' "$$tmp/ysa.c" || { echo "infer-test: FAIL (a method whose sites' blocks all answer an Integer returned it boxed, for another method's blocks)"; ok=0; }; \
 	$(SPINEL) test/subclass_only_method_answer.rb -c --no-line-map -o "$$tmp/soma.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (subclass_only_method_answer: -c)"; ok=0; }; \
 	grep -Fq 'static inline sp_int sp_area_sum(' "$$tmp/soma.c" || { echo "infer-test: FAIL (a method only the subclasses define, called on an object held as their base, answered its Integer boxed)"; ok=0; }; \
 	$(SPINEL) test/subclass_only_reader_answer.rb -c --no-line-map -o "$$tmp/sora.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (subclass_only_reader_answer: -c)"; ok=0; }; \
 	grep -Fq 'static inline sp_float sp_rb_w_sum(' "$$tmp/sora.c" || { echo "infer-test: FAIL (an attr_reader only the subclasses define, called on an object held as their base, answered its Float boxed)"; ok=0; }; \
+	$(SPINEL) test/infer/hash_nonnil_key_stays_typed.rb -c --no-line-map -o "$$tmp/hnk.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (hash_nonnil_key_stays_typed: -c)"; ok=0; }; \
+	! grep -q 'sp_PolyPolyHash_new' "$$tmp/hnk.c" || { echo "infer-test: FAIL (a key a guard or an || keeps from nil boxed the Hash it is stored in)"; ok=0; }; \
 	$(SPINEL) test/hash_store_boxed_unbounded.rb -c --no-line-map -o "$$tmp/hbu.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (hash_store_boxed_unbounded: -c)"; ok=0; }; \
 	! grep -q 'sp_PolyPolyHash_new' "$$tmp/hbu.c" || { echo "infer-test: FAIL (an unbounded boxed store widened a known Hash)"; ok=0; }; \
 	$(SPINEL) test/infer/method_capture_push_keeps_int_array.rb -c --no-line-map -o "$$tmp/mcp.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (method_capture_push_keeps_int_array: -c)"; ok=0; }; \
@@ -1501,9 +1524,9 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	  { echo "infer-test: FAIL (fill on an Integer or Float Array stores slot by slot again instead of its span: sp_<K>Array_fill_span)"; ok=0; }; \
 	$(SPINEL) test/each_counter_reads_in_place.rb -c --no-line-map -o "$$tmp/ecr.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (each_counter_reads_in_place: -c)"; ok=0; }; \
 	[ "$$(grep -cE '^static [^(]* sp_(rb_)?(dot_ewi|idot_ewi|dot_count)\(.*\{$$' "$$tmp/ecr.c")" = 3 ] || { echo "infer-test: FAIL (each_counter_reads_in_place: dot_ewi, idot_ewi or dot_count not found)"; ok=0; }; \
-	[ "$$(awk '/^static [^(]* sp_(rb_)?dot_ewi\(.*\{$$/,/^\}/' "$$tmp/ecr.c" | grep -oE '_hcv[0-9]+_[0-9]+\[' | sort -u | wc -l | tr -d ' ')" = 2 ] || \
+	[ "$$(awk '/^static [^(]* sp_(rb_)?dot_ewi\(.*\{$$/,/^}$$/' "$$tmp/ecr.c" | grep -oE '_hcv[0-9]+_[0-9]+\[' | sort -u | wc -l | tr -d ' ')" = 2 ] || \
 	  { echo "infer-test: FAIL (an each_with_index no longer reads its element and the other array at the counter in place: hcv_begin_walk, dot_ewi)"; ok=0; }; \
-	[ "$$(awk '/^static [^(]* sp_(rb_)?idot_ewi\(.*\{$$/,/^\}/' "$$tmp/ecr.c" | grep -oE '_hcv[0-9]+_[0-9]+\[' | sort -u | wc -l | tr -d ' ')" = 2 ] || \
+	[ "$$(awk '/^static [^(]* sp_(rb_)?idot_ewi\(.*\{$$/,/^}$$/' "$$tmp/ecr.c" | grep -oE '_hcv[0-9]+_[0-9]+\[' | sort -u | wc -l | tr -d ' ')" = 2 ] || \
 	  { echo "infer-test: FAIL (an each_with_index no longer reads its element and the other array at the counter in place: hcv_begin_walk, idot_ewi)"; ok=0; }; \
 	[ "$$(awk '/^static [^(]* sp_(rb_)?dot_count\(.*\{$$/,/^\}/' "$$tmp/ecr.c" | grep -oE '_hcv[0-9]+_[0-9]+\[' | sort -u | wc -l | tr -d ' ')" = 2 ] || \
 	  { echo "infer-test: FAIL (a counted each no longer reads its element and the other array at the counter in place: hcv_begin_walk, dot_count)"; ok=0; }; \
@@ -1727,6 +1750,7 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	SPINEL_SPLIT_STRICT=1 $(SPINEL) --int-overflow=wrap --jobs=3 test/infer/split_build_overflow_mode.rb -o "$$tmp/splitov" >/dev/null 2>&1 && [ "$$("$$tmp/splitov" 2>&1 | tr '\n' ' ')" = "7 0 " ] || { echo "infer-test: FAIL (a split build's parts are not compiled in --int-overflow=wrap)"; ok=0; }; \
 	SPINEL_SPLIT_STRICT=1 $(SPINEL) --jobs=3 test/infer/split_build_sdk_decls.rb -o "$$tmp/splitsdk" >/dev/null 2>&1 && [ "$$("$$tmp/splitsdk" 2>&1)" = "42" ] || { echo "infer-test: FAIL (a split build refuses an empty declaration, or a struct whose ; follows a #pragma line, as the macOS 27 SDK headers hold)"; ok=0; }; \
 	SPINEL_SPLIT_STRICT=1 $(SPINEL) --jobs=3 test/infer/split_build_long_names.rb -o "$$tmp/splitln" >/dev/null 2>&1 && [ "$$("$$tmp/splitln" 2>&1)" = "42" ] || { echo "infer-test: FAIL (a split build declines a C name of 128 bytes or more: a function, prototype, variable or pointer to function, or a Ruby method's)"; ok=0; }; \
+	SPINEL_SPLIT_STRICT=1 $(SPINEL) --jobs=3 test/dedit_unresolved_call_typed_slot.rb -o "$$tmp/splitde" >/dev/null 2>&1 && "$$tmp/splitde" > "$$tmp/splitde.out" && cmp -s "$$tmp/splitde.out" test/dedit_unresolved_call_typed_slot.rb.expected || { echo "infer-test: FAIL (a split build of a program that edits visibility at run time: a part that looks a name up takes the size of sp_dedit_names, declared there without one)"; ok=0; }; \
 	SPINEL_INCREMENTAL_STRICT=1 SPINEL_CACHE_DIR="$$tmp/inc_ln" $(SPINEL) --incremental test/infer/split_build_long_names.rb -o "$$tmp/splitlni" >/dev/null 2>&1 && [ "$$("$$tmp/splitlni" 2>&1)" = "42" ] || { echo "infer-test: FAIL (an --incremental build declines a C name of 128 bytes or more)"; ok=0; }; \
 	SPINEL_SPLIT_STRICT=1 SPINEL_KEEP_SPLIT=1 $(SPINEL) --jobs=2 test/dispatch_override_param_list.rb -o "$$tmp/splitm" >/dev/null 2>"$$tmp/splitm.err"; d=$$(sed -n 's/^spinel: split kept at //p' "$$tmp/splitm.err"); \
 	{ [ -n "$$d" ] && cat "$$d"/sp_sys_h*.h | grep -q '^# [0-9][0-9]* ".*" 3' && grep -q '^# [0-9][0-9]* "test/dispatch_override_param_list.rb"$$' "$$d"/sp_part*.c; } || { echo "infer-test: FAIL (#8579 a split build's parts lost the line markers: system headers and the .rb are unmarked)"; ok=0; }; \
@@ -1882,11 +1906,11 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	$(SPINEL) test/loop_chunked_polls.rb --int-overflow=wrap -c --no-line-map -o "$$tmp/lcw.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (loop_chunked_polls: -c wrap)"; ok=0; }; \
 	awk '/^[a-z].* sp_Box_sum_to\(.*\{$$/,/^}/' "$$tmp/lcw.c" | grep -qF '= SP_CHUNK_RUN(lv_j, self->iv_n, 1024, 1LL, 1, 0);' || { echo "infer-test: FAIL (a chunked loop's run is not SP_CHUNK_RUN, whose wrap form counts its passes so a variable that wraps past its bound reaches a poll)"; ok=0; }; \
 	$(SPINEL) test/iter_chunked_polls.rb -c --no-line-map -o "$$tmp/icp.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (iter_chunked_polls: -c)"; ok=0; }; \
-	for f in isum wsum byte_total; do awk "/^[a-z].* sp_$$f\\(.*\\{\$$/,/^}/" "$$tmp/icp.c" | grep -q 'sp_chunk_run_end(' || { echo "infer-test: FAIL (a block loop the region holds polls at each pass, not once per run: $$f)"; ok=0; }; done; \
+	for f in isum wsum byte_total; do awk "/^[a-z].* sp_$$f\\(.*\\{\$$/,/^}$$/" "$$tmp/icp.c" | grep -q 'sp_chunk_run_end(' || { echo "infer-test: FAIL (a block loop the region holds polls at each pass, not once per run: $$f)"; ok=0; }; done; \
 	awk '/^[a-z].* sp_lens\(.*\{$$/,/^}/' "$$tmp/icp.c" | grep -q 'sp_chunk_run_end(' && { echo "infer-test: FAIL (a block loop whose pass counts a String's characters runs 1024 of them between polls)"; ok=0; }; \
 	awk '/^[a-z].* sp_(rb_)?fill\(.*\{$$/,/^}/' "$$tmp/icp.c" | grep -q 'SP_CHUNK_FITS(' || { echo "infer-test: FAIL (a times whose block stores into an array has no plain loop, though no store grows its count)"; ok=0; }; \
-	awk '/^[a-z].* sp_(rb_)?copy\(.*\{$$/,/^}/' "$$tmp/icp.c" | grep -q 'sp_chunk_run_end(' || { echo "infer-test: FAIL (an each_with_index whose block stores into an array polls at each pass)"; ok=0; }; \
-	awk '/^[a-z].* sp_(rb_)?copy\(.*\{$$/,/^}/' "$$tmp/icp.c" | grep -q 'SP_CHUNK_FITS(' && { echo "infer-test: FAIL (an each_with_index whose block stores into an array runs a plain loop with no poll, though the store may grow the length it walks)"; ok=0; }; \
+	awk '/^[a-z].* sp_(rb_)?copy\(.*\{$$/,/^}$$/' "$$tmp/icp.c" | grep -q 'sp_chunk_run_end(' || { echo "infer-test: FAIL (an each_with_index whose block stores into an array polls at each pass)"; ok=0; }; \
+	awk '/^[a-z].* sp_(rb_)?copy\(.*\{$$/,/^}$$/' "$$tmp/icp.c" | grep -q 'SP_CHUNK_FITS(' && { echo "infer-test: FAIL (an each_with_index whose block stores into an array runs a plain loop with no poll, though the store may grow the length it walks)"; ok=0; }; \
 	awk '/^[a-z].* sp_until_zero\(.*\{$$/,/^}/' "$$tmp/icp.c" | grep -q 'sp_chunk_run_end(' || { echo "infer-test: FAIL (a block loop whose pass may raise polls at each pass, so a raise mid-run is not tested)"; ok=0; }; \
 	$(SPINEL) test/range_each_chunked_polls.rb -c --no-line-map -o "$$tmp/rcp.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (range_each_chunked_polls: -c)"; ok=0; }; \
 	for f in rsum revens rfill runtil_zero; do awk "/^[a-z].* sp_$$f\\(.*\\{\$$/,/^}/" "$$tmp/rcp.c" | grep -q 'sp_chunk_run_end(' || { echo "infer-test: FAIL (an Integer Range's each in a block loop's region polls at each pass, not once per run: $$f)"; ok=0; }; done; \
@@ -1899,7 +1923,7 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	awk '/^[a-z].* sp_take_lit\(.*\{$$/,/^}/' "$$tmp/rlo.c" | grep -q 'sp_range_first_n(' || { echo "infer-test: FAIL (another method's parameter of the same name keeps a Range local from reading as its literal: its take leaves the literal's prefix)"; ok=0; }; \
 	grep -q '/\*@CP' "$$tmp/icp.c" "$$tmp/lcr.c" "$$tmp/lcw.c" "$$tmp/rcp.c" "$$tmp/iwc.c" "$$tmp/rlo.c" && { echo "infer-test: FAIL (a block loop's poll marks were left in the C)"; ok=0; }; \
 	$(SPINEL) test/iter_chunked_polls.rb -c -o "$$tmp/icl.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (iter_chunked_polls: -c with the line map)"; ok=0; }; \
-	for f in isum wsum byte_total; do awk "/^[a-z].* sp_$$f\\(.*\\{\$$/,/^}/" "$$tmp/icl.c" | grep -q 'sp_chunk_run_end(' || { echo "infer-test: FAIL (with the line map's #line directives in its body, a block loop polls at each pass: $$f)"; ok=0; }; done; \
+	for f in isum wsum byte_total; do awk "/^[a-z].* sp_$$f\\(.*\\{\$$/,/^}$$/" "$$tmp/icl.c" | grep -q 'sp_chunk_run_end(' || { echo "infer-test: FAIL (with the line map's #line directives in its body, a block loop polls at each pass: $$f)"; ok=0; }; done; \
 	$(SPINEL) test/iter_chunked_polls.rb --int-overflow=promote -c --no-line-map -o "$$tmp/icpp.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (iter_chunked_polls: -c promote)"; ok=0; }; \
 	awk '/^[a-z].* sp_fsum\(.*\{$$/,/^}/' "$$tmp/icpp.c" | grep -q '_hcl' || { echo "infer-test: FAIL (a Float Array's walk under promote is not held by a region)"; ok=0; }; \
 	awk '/^[a-z].* sp_fsum\(.*\{$$/,/^}/' "$$tmp/icpp.c" | grep -q 'sp_chunk_run_end(' && { echo "infer-test: FAIL (a block loop under promote, where no region loop takes runs (hc_subtree_slow), runs 1024 passes between polls)"; ok=0; }; \
@@ -3836,6 +3860,14 @@ UNPLACED_DEFINERS_LIMIT ?= 2.3
 # one buffer for the pass, 2.13x, as a compiler without the asks reads. The
 # limit sits between them.
 STRUCT_BLOCKS_LIMIT ?= 2.3
+# N classes with method_missing against N plain ones (test/scale/mm_conversions.sh),
+# compiled to C at N=20 and N=40: the work of the 20 more classes with method_missing
+# over that of the 20 more plain ones. Each such class takes a helper for each
+# conversion (desugar_conv_method_missing), whose call of method_missing widens its
+# __send__ to each conversion's name: 0.62x without the helpers, 8.77x with them
+# called (not spliced, which read more). Linear in N either way, so no ratio at 2x
+# N sees them. (At N=10 the classes without helpers read more than at N=20.)
+MM_CONVERSIONS_LIMIT ?= 10
 # Splices into one class (test/scale/splices.sh), compiled to C at K=200 and
 # K=400: an included hook whose class_eval block runs K class_eval texts in
 # its includer, and K texts in the class's own body, K over a constant list
@@ -4451,6 +4483,10 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	gen struct_blocks 100 sb1.rb; gen struct_blocks 200 sb2.rb; \
 	sba=$$(sw --emit-rbs -o "$$tmp/sb1.rbs" "$$tmp/sb1.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	sbb=$$(sw --emit-rbs -o "$$tmp/sb2.rbs" "$$tmp/sb2.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	gen mm_conversions "20 mm" mcx2.rb; gen mm_conversions "40 mm" mcx4.rb; \
+	gen mm_conversions "20 plain" mcy2.rb; gen mm_conversions "40 plain" mcy4.rb; \
+	mcxa=$$(sw -c -o "$$tmp/mcx2.c" "$$tmp/mcx2.rb") && mcxb=$$(sw -c -o "$$tmp/mcx4.c" "$$tmp/mcx4.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	mcya=$$(sw -c -o "$$tmp/mcy2.c" "$$tmp/mcy2.rb") && mcyb=$$(sw -c -o "$$tmp/mcy4.c" "$$tmp/mcy4.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	gen module_functions 100 jf1.rb; gen module_functions 200 jf2.rb; \
 	jia=$$(sw -c -o "$$tmp/jf1.c" "$$tmp/jf1.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	jib=$$(sw -c -o "$$tmp/jf2.c" "$$tmp/jf2.rb") || { rm -rf "$$tmp"; exit 1; }; \
@@ -4777,6 +4813,11 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	awk -v a="$$sba" -v b="$$sbb" -v lim="$(STRUCT_BLOCKS_LIMIT)" 'BEGIN { r = b / a; \
 	  printf "scale-test: Struct block anonymity work at 2x the blocks is %.2fx (%d, %d units; limit %.2f)\n", r, a, b, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (the anonymity pass scanned the program per call of a Struct block: see block_only_declares)"; exit 1; }; \
+	awk -v ma="$$mcxa" -v mb="$$mcxb" -v pa="$$mcya" -v pb="$$mcyb" -v lim="$(MM_CONVERSIONS_LIMIT)" 'BEGIN { a = mb - ma; b = pb - pa; \
+	  if (a <= 0 || b <= 0) { printf "scale-test: FAIL (no growth measured for test/scale/mm_conversions.sh: %d, %d, %d, %d)\n", ma, mb, pa, pb; exit 2 } \
+	  r = a / b; \
+	  printf "scale-test: method_missing class work over a plain class is %.2fx (%d, %d units; limit %.2f)\n", r, a, b, lim; exit (r > lim) }' || \
+	  { [ $$? -eq 2 ] || echo "scale-test: FAIL (a class with method_missing took more work for its conversions: see desugar_conv_method_missing)"; exit 1; }; \
 	awk -v a="$$jia" -v b="$$jib" -v lim="$(MODULE_FUNCTIONS_LIMIT)" 'BEGIN { r = b / a; \
 	  printf "scale-test: module function work at 2x the modules is %.2fx (%d, %d units; limit %.2f)\n", r, a, b, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (a module function's copy or its mapping to the def grew superlinearly: see ct_def_version and mf_copy_entries)"; exit 1; }; \

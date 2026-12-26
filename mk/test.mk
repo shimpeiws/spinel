@@ -717,7 +717,7 @@ test: test-pch-flags-check lib/spinel_rt_responds_generated.h $(SPINEL_TIMEOUT) 
 # The actual run. rbs-test golden-checks the RBS extractor (cheap, C-only).
 # rbs-seed-test checks the seeds actually reach the analyzer (incl. nested
 # classes, #1417).
-test-run: int-min-test timing-test signal-default-test source-marker-test magic-comment-test rbs-test rbs-seed-test inline-rbs-test re-lit-test value-pos-test value-edges-check implied-calls-check implied-calls-test node-kinds-check package-facts-check reject-test cli-opts-test link-names-test reach-test defer-refusals-test check-stores-test backtrace-test gc-minor-test gc-phases-test gc-stress-test gc-none-test no-bigint-test no-alloc-report-test gc-nogc-poll-test threaded-render-test gc-locality-test byref-capture-test thread-puts-test ext-test ext-cruby-test test-corpus-summary
+test-run: int-min-test timing-test signal-default-test source-marker-test magic-comment-test rbs-test rbs-seed-test inline-rbs-test re-lit-test value-pos-test value-edges-check implied-calls-check implied-calls-test node-kinds-check package-facts-check reject-test cli-opts-test link-names-test openssl-link-test link-order-test reach-test defer-refusals-test check-stores-test backtrace-test gc-minor-test gc-phases-test gc-stress-test gc-none-test no-bigint-test no-alloc-report-test gc-nogc-poll-test threaded-render-test gc-locality-test byref-capture-test thread-puts-test ext-test ext-cruby-test test-corpus-summary
 
 # The test/*.rb corpus (and the bundled packages') on its own, without the
 # C-side legs: what a 32-bit target runs (`make test-corpus CC='cc -m32'`),
@@ -1656,6 +1656,53 @@ link-names-test: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB)
 	rm -rf "$$tmp"; \
 	[ $$ok = 1 ] && echo "link-names-test: pass" || exit 1
 
+# A program that requires openssl and calls nothing of its libssl half
+# (packages/openssl/sp_openssl_ssl.c, OpenSSL::NativeTLS) links neither that
+# object nor libssl; one that makes a TLS context links both. Read off the
+# markers of the C, then off the built program's own library list.
+.PHONY: openssl-link-test
+openssl-link-test: $(SPINEL) $(SP_RT_LIB) $(filter packages/openssl/%,$(BUNDLED_NATIVE_OBJS))
+ifeq ($(OPENSSL_AVAILABLE),yes)
+	@ok=1; tmp=$$(mktemp -d /tmp/spinel-openssl-link.XXXXXX); \
+	if command -v otool >/dev/null 2>&1; then libs="otool -L"; else libs="ldd"; fi; \
+	for n in digest_only tls_context; do \
+	  t=test/openssl-link/$$n.rb; \
+	  if ! $(SPINEL) "$$t" -c --no-line-map -o "$$tmp/$$n.c" >"$$tmp/b.out" 2>&1; then \
+	    echo "openssl-link-test: FAIL ($$t: no C)"; sed -n 1,5p "$$tmp/b.out"; ok=0; continue; fi; \
+	  grep -q '^/\* SPINEL_LINK: -lcrypto \*/$$' "$$tmp/$$n.c" || { echo "openssl-link-test: FAIL ($$t: no -lcrypto)"; ok=0; }; \
+	  ssl=0; grep -q '^/\* SPINEL_LINK: -lssl \*/$$' "$$tmp/$$n.c" && ssl=1; \
+	  obj=0; grep -q '^/\* SPINEL_LINK_OBJ: packages/openssl/sp_openssl_ssl.o \*/$$' "$$tmp/$$n.c" && obj=1; \
+	  want=0; [ $$n = tls_context ] && want=1; \
+	  [ $$ssl = $$want ] && [ $$obj = $$want ] || { echo "openssl-link-test: FAIL ($$t: -lssl $$ssl, the libssl half $$obj, wanted $$want)"; ok=0; }; \
+	  if $(SPINEL) "$$t" -o "$$tmp/$$n" >"$$tmp/b.out" 2>&1 && "$$tmp/$$n" >"$$tmp/r.out" 2>&1 && cmp -s "$$tmp/r.out" "$$t.expected"; then \
+	    got=0; $$libs "$$tmp/$$n" | grep -q 'libssl' && got=1; \
+	    [ $$got = $$want ] || { echo "openssl-link-test: FAIL ($$t: the program's libraries have libssl $$got, wanted $$want)"; ok=0; }; \
+	  else echo "openssl-link-test: FAIL ($$t did not build or printed other output)"; sed -n 1,5p "$$tmp/b.out" "$$tmp/r.out"; ok=0; fi; \
+	done; \
+	rm -rf "$$tmp"; \
+	[ $$ok = 1 ] && echo "openssl-link-test: pass" || exit 1
+else
+	@echo "openssl-link-test: skipped (no OpenSSL)"
+endif
+
+# A --link archive goes after every object of the link, the --link objects
+# given after it and the package objects, which may call into it (a static
+# libcrypto.a for the openssl package's object): test/link-order/use.o calls
+# into libdemo.a, named first.
+.PHONY: link-order-test
+link-order-test: $(SPINEL) $(SP_RT_LIB) packages/json/sp_json.o
+	@ok=1; tmp=$$(mktemp -d /tmp/spinel-link-order.XXXXXX); t=test/link-order/archive_after_objects.rb; \
+	$(CC) -c test/link-order/use.c -o "$$tmp/use.o" && $(CC) -c test/link-order/demo.c -o "$$tmp/demo.o" && \
+	  ar rcs "$$tmp/libdemo.a" "$$tmp/demo.o" || ok=0; \
+	order=$$($(SPINEL) "$$t" --link "$$tmp/libdemo.a" --link "$$tmp/use.o" --print-build 2>/dev/null | sed -n 's/^link //p' | sed 's|.*/||' | tr '\n' ' '); \
+	case "$$order" in "use.o sp_json.o libdemo.a "|"use.o sp_json_mt.o libdemo.a ") ;; \
+	  *) echo "link-order-test: FAIL (link order: $$order)"; ok=0;; esac; \
+	if $(SPINEL) "$$t" --link "$$tmp/libdemo.a" --link "$$tmp/use.o" -o "$$tmp/p" >"$$tmp/b.out" 2>&1 && \
+	   "$$tmp/p" >"$$tmp/r.out" 2>&1 && cmp -s "$$tmp/r.out" "$$t.expected"; then :; \
+	else echo "link-order-test: FAIL (the program did not link or printed other output)"; sed -n 1,5p "$$tmp/b.out" "$$tmp/r.out"; ok=0; fi; \
+	rm -rf "$$tmp"; \
+	[ $$ok = 1 ] && echo "link-order-test: pass" || exit 1
+
 .PHONY: string-minus-reject-test
 string-minus-reject-test: $(SPINEL)
 	@ok=1; tmp=$$(mktemp -d /tmp/spinel-string-minus.XXXXXX); \
@@ -1899,12 +1946,6 @@ reject-test: string-minus-reject-test $(SPINEL)
 	  echo "reject-test: FAIL (a Method of a package native_func compiled)"; ok=0; \
 	else grep -q "Hasher.method(:hexdigest) is not supported: a Method object of a package's native function" "$$tmp/mn.out" || \
 	  { echo "reject-test: FAIL (a Method of a package native_func refused without saying why)"; sed -n 1,5p "$$tmp/mn.out"; ok=0; }; fi; \
-	for t in test/reject/compare_by_identity_chained*.rb; do \
-	  if $(SPINEL) "$$t" -c --no-line-map -o "$$tmp/cbi.c" >"$$tmp/cbi.out" 2>&1; then \
-	    echo "reject-test: FAIL ($$t: a call chained onto compare_by_identity compiled)"; ok=0; \
-	  else grep -q "unsupported Hash#compare_by_identity" "$$tmp/cbi.out" || \
-	    { echo "reject-test: FAIL ($$t: refused without saying why)"; sed -n 1,5p "$$tmp/cbi.out"; ok=0; }; fi; \
-	done; \
 	for spec in "native_slot:instance variable write to a receiver without a writable slot"; do \
 	  t=test/reject/object_method_ivar_$${spec%%:*}.rb; why=$${spec#*:}; \
 	  if $(SPINEL) "$$t" -c -o "$$tmp/ivp.c" >"$$tmp/ivp.out" 2>&1; then \

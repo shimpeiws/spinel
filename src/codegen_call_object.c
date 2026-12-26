@@ -60,12 +60,6 @@ static struct { CgSelfState outer; int blk, own, sc, flip_cm, flip_cls, cls; } i
 static int ie_nframes;
 int ie_frame_depth(void) { return ie_nframes; }
 void ie_frame_depth_reset(int d) { ie_nframes = d; }
-static int node_within(const NodeTable *nt, int root, int n) {
-  if (root < 0) return 0;
-  if (root == n) return 1;
-  int ch; for (NtChildIter ci = nt_children(nt, root); nt_child_next(nt, &ci, &ch); ) if (node_within(nt, ch, n)) return 1;
-  return 0;
-}
 /* the frame of the outermost block node is outside of, plus one, or 0; a
    frame of another scope than node's (a method inlined into the block, or
    the method around one) is skipped */
@@ -73,7 +67,7 @@ int ie_self_outside(Compiler *c, int node, CgSelfState *out) {
   int last = -1, own = comp_scope_of(c, node)->idx;
   for (int i = ie_nframes - 1; i >= 0; i--) {
     if (ie_frames[i].own != own) continue;
-    if (node_within(c->nt, ie_frames[i].blk, node)) break;
+    if (nt_subtree_contains(c->nt, ie_frames[i].blk, node)) break;
     last = i;
   }
   if (last < 0) return 0;
@@ -495,9 +489,9 @@ int emit_call_identity_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
     /* a class value: the identity its box carries (its id, or the name a
        name-backed class boxes by), so a boxed copy of it answers the same */
     else if (rt == TY_CLASS) {
-      buf_puts(b, "((sp_int)(uintptr_t)sp_poly_identity_ptr(sp_box_class(");
+      buf_puts(b, "sp_poly_object_id(sp_box_class(");
       emit_expr(c, recv, b);
-      buf_puts(b, ")))");
+      buf_puts(b, "))");
     }
     /* a boxed value: an immediate's id is the one the typed arms above
        answer for it, any other value's its identity (sp_poly_object_id) */
@@ -2787,7 +2781,10 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
             view_pop(c, fv);
             /* a face that answers another hash boxes
                through a different entry point than emit_boxed_text picks */
-            if (ty_is_array(fac) || fac == TY_ENUMERATOR) natg = fac;
+            /* (not beside a class's own method of the name that answers
+               something else: the dispatch's one slot holds both answers) */
+            if ((ty_is_array(fac) || fac == TY_ENUMERATOR) &&
+                an_poly_concrete(c, id, nt_str(nt, id, "name"), fac) == fac) natg = fac;
           }
           /* a blockless map there makes the Enumerator a plain call does */
           if (ret2 == TY_POLY && natg == TY_POLY && nt_ref(nt, id, "block") < 0 && nt_ref(nt, id, "arguments") < 0 &&

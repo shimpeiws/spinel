@@ -134,10 +134,13 @@ static long g_pa_trial_kept, g_pa_trial_dropped;
    which it answers with the TypeError a walk of one raises (without it the
    Range fell to the user-class switch's NoMethodError) */
 void emit_penum_kind_test(Compiler *c, int id, const char *name, Buf *b, int tv) {
-  buf_printf(b, "_t%d.tag == SP_TAG_OBJ && (sp_poly_is_array_kind(_t%d.cls_id) || sp_poly_is_hash_kind(_t%d.cls_id) || "
-                "_t%d.cls_id == SP_BUILTIN_RANGE || _t%d.cls_id == SP_BUILTIN_STR_RANGE || _t%d.cls_id == SP_BUILTIN_ENUMERATOR || "
+  buf_printf(b, "_t%d.tag == SP_TAG_OBJ && (sp_poly_is_array_kind(_t%d.cls_id) || sp_poly_is_hash_kind(_t%d.cls_id) || ", tv, tv, tv);
+  /* (an Integer Range, unless the program's Range has the method itself (`class Range; def each`): the dispatch's
+     Range arm takes it, as the key maps it to the reopening) */
+  if (an_builtin_reopen_owner(c, id, CORE_RANGE, name) < 0) buf_printf(b, "_t%d.cls_id == SP_BUILTIN_RANGE || ", tv);
+  buf_printf(b, "_t%d.cls_id == SP_BUILTIN_STR_RANGE || _t%d.cls_id == SP_BUILTIN_ENUMERATOR || "
                 "_t%d.cls_id == SP_BUILTIN_FLOAT_RANGE || _t%d.cls_id == SP_BUILTIN_OBJ_RANGE",
-             tv, tv, tv, tv, tv, tv, tv, tv);
+             tv, tv, tv, tv);
   /* an IO walks its lines for Enumerable's names, unless the program's
      reopening of IO or File has the method; it has no index */
   if ((!name || !sp_streq(name, "index")) && an_builtin_reopen_owner(c, id, CORE_IO, name) < 0 &&
@@ -4565,13 +4568,11 @@ static void emit_poly_cases_arr_index_intersect(Compiler *c, int id, int cop, co
   }
   if (ps->intersect) {
     poly_obs_builtin(PB_INTERSECT);
-    Repr ar2 = repr_of(c, T->argv[0]);
+    /* (as the temp holds it, not as the argument is typed: an arm of a method of the program's may box it) */
     Buf ab2 = {0};
-    if (ar2.kind == RK_BOXED) buf_printf(&ab2, "_t%d", T->atmp[0]);
-    else {
-      char tn2[32]; snprintf(tn2, sizeof tn2, "_t%d", T->atmp[0]);
-      emit_boxed_repr(c, repr_rendered(c, ar2.as_ty, T->atmp_h && T->atmp_h[0]), tn2, &ab2);
-    }
+    /* (an `[]` nothing gives an element type: the operand must be an Array) */
+    if (T->atmp_ty[0] != TY_POLY && repr_of(c, T->argv[0]).untyped) buf_puts(&ab2, "sp_box_poly_array(sp_PolyArray_new())");
+    else poly_emit_boxed_temp_buf(c, T, 0, &ab2);
     buf_puts(b, k_poly_arr6_cases);
     buf_printf(b, " _t%d = %ssp_poly_intersect_p_eql(_t%d, %s)%s; break;",
                T->tr, T->ret == TY_POLY ? "sp_box_bool(" : "", T->tv, ab2.p ? ab2.p : "sp_box_nil()", T->ret == TY_POLY ? ")" : "");
@@ -4870,6 +4871,21 @@ static void emit_poly_miss_raise(Compiler *c, int id, const char *name, const Po
   }
   if (argc == 1) buf_puts(b, "sp_box_nil()");
   buf_puts(b, "})); break;");
+}
+/* The same raise, for the class-value switch's default of call id (emit_poly_cls_value_prearm): the receiver in
+   _t<tv>, the arguments in the temps atmp */
+void emit_poly_cls_miss_raise(Compiler *c, int id, const char *name, int argc, const int *argv, const int *atmp,
+                              const TyKind *atmp_ty, const unsigned char *atmp_h, int tv, Buf *b) {
+  PolyTemps T = {0};
+  T.argc = T.pos_argc = argc;
+  T.argv = argv;
+  T.atmp = atmp;
+  T.atmp_ty = atmp_ty;
+  T.atmp_h = atmp_h;
+  T.tv = tv;
+  T.id = id;
+  buf_puts(b, " default:");
+  emit_poly_miss_raise(c, id, name, &T, tv, b);
 }
 void emit_poly_defaults_n(Compiler *c, int id, int recv, const char *name, const PolySpecialsN *ps,
                           const PolyTemps *T, const PolyKw *kw, int splat_a, int is_aref, int is_aref2,

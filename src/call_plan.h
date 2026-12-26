@@ -148,6 +148,7 @@ typedef enum {
   BSUP_STRUCT_EQ,     /* Struct#== and Data#==: an object of the same class whose members are == */
   BSUP_COMP_CLAMP,    /* Comparable#clamp */
   BSUP_COMP_BETWEEN,  /* Comparable#between? */
+  BSUP_COMP_OP,       /* Comparable#==, <, <=, > and >= */
   BSUP_SAME,          /* BasicObject#== / #equal?, Kernel#eql?: the same object */
   BSUP_FALSE,         /* BasicObject#!, Kernel#nil?: false */
   BSUP_FROZEN,        /* Kernel#frozen? */
@@ -446,9 +447,13 @@ typedef enum { CP_BAM_UNCHECKED, CP_BAM_BUILTIN, CP_BAM_NEVER } CplanBuiltinMiss
 typedef struct { int cls, vis; } CplanCaptureVis;
 typedef struct {
   CplanBuiltinMiss builtin;
-  int *missing, n, class_value;
+  int *missing, n, class_value, class_private;
   CplanCaptureVis *overrides;
   int root_vis, noverrides;
+  /* (the classes whose method of the name has cells, a version the run may not have made yet where the capture
+     runs: each class's cells, the respond_to? of the name reads them so, cplan_presence_cells; ncells of them) */
+  int *cell_cls, ncells;
+  struct CplanCells *cells;
 } CplanCaptureGuard;
 CplanCaptureGuard cplan_capture_guard(Compiler *c, int id, int wrapper, const char *sym);
 /* The method scope call `id` runs when it asks for `name`: on cls's
@@ -541,6 +546,10 @@ struct IcCall *call_node_implied_names(Compiler *c, int id, struct IcCall *buf, 
    literal first argument (a send of a send unwound); *used is the number
    of arguments the sends took. NULL when that name is computed or absent. */
 const char *call_sent_name(const NodeTable *nt, int id, int *used);
+/* The names a send's name argument v may be where every value it can answer is a Symbol or String literal
+   (`f ? :a : :b`: an if, unless or else of such, in parentheses or a statements list's last): at most cap of them
+   into out from out[n], their count, or -1 for any other argument */
+int sent_literal_names(const NodeTable *nt, int v, const char **out, int n, int cap);
 /* The method a reopened Random or Enumerator (rt) gives call id's receiver
    ahead of the builtin: public, and surely defined when the call runs; -1
    otherwise, where the call stays the builtin's arms' to answer. */
@@ -986,6 +995,14 @@ void ver_cells_settle(Compiler *c);
    (CallPlan.vis_cell): an Integer, SP_VIS_PRIVATE where the live version is private. NULL
    for a call with no guard, and for a cell no emitted code reads (ver_cells_settle) */
 const LocalVar *cplan_vis_cell_var(Compiler *c, const CallPlan *p);
+/* The global holding the version cell of the undef of `name` that class cls inherits from below class `above` (or makes
+   itself): the undef has run where it holds *n. NULL where there is none, where the method has another version there,
+   and for a cell no emitted code reads. */
+const LocalVar *cplan_undef_cell_var(Compiler *c, int cls, int above, const char *name, int *n);
+/* The cells of the undefs a super_method of a Method of scope mi passes on its way to the class of the method it names
+   (cplan_super_method_target): one that has run, its cell g[i] holding n[i], stops the lookup, and the super_method is
+   nil. How many, at most max. */
+int cplan_super_undefs(Compiler *c, int mi, const LocalVar **g, int *n, int max);
 /* Does a module Object includes have a method `name` of its own, which answers a call on any object while a private
    top-level def of the name has not run? */
 int cplan_object_mixin_answers(Compiler *c, const char *name);
@@ -1855,6 +1872,7 @@ int *cplan_exc_block_targets(Compiler *c, int id, const char *name, int *n);
 /* May the super of s, a method of an exception class, reach a reopened builtin exception's method that takes a block? */
 int cplan_exc_super_takes_block(Compiler *c, const Scope *s);
 int cplan_exc_reopened(Compiler *c, const char *name, int skip);
+int cplan_exc_missing_name(Compiler *c, const char *name);
 int exc_subclass_defines(Compiler *c, const char *name);
 int exc_own_eq_name(Compiler *c, const char *name);
 int exc_own_object_call(Compiler *c, int id, const char *name);
@@ -1873,6 +1891,9 @@ void exc_order_note(Compiler *c);   /* reads the program as written, ahead of ea
 void exc_order_free(Compiler *c);
 void exc_responds_free(Compiler *c);
 int cplan_exc_object_reopened(Compiler *c, int id, int k, const char *name);
+/* Does an exception class of the program's, or a reopened builtin one, have a to_str? String#== then asks the
+   exception's ==. */
+int exc_has_to_str(Compiler *c);
 int exc_subclass_writes(Compiler *c, const char *name);
 int exc_attr_written(Compiler *c, const char *name, int argc);
 const int *exc_writer_classes(Compiler *c, const char *base, int *n);   /* the exception classes whose writer of attribute base a write on a rescued value reaches, ascending; the memo's */
@@ -2385,6 +2406,13 @@ int cplan_super_needs_method_missing(Compiler *c, int id);
 int cplan_cmethod_protected_open(Compiler *c, int id, int owner);
 int cplan_cmethod_visible(Compiler *c, int id, int ci, const char *name);
 int cplan_cmethod_statically_closed(Compiler *c, int id, int k, const char *nm, int mi, const MethodLookup *ml);
+/* What the arms of call id on a class value share when they ask whether class method nm is closed to it: may is 0 where
+   none can be; w is the window the call runs over (analyze.h). Asked once for the call */
+struct ClassValueVis;
+void cplan_class_value_vis(Compiler *c, int id, const char *nm, struct ClassValueVis *q);
+/* ...and class k's arm, whose method is mi: the visibility that refuses the call wherever it runs, SP_VIS_PUBLIC where the
+   call reaches the method, or may (a word that stands after a run of the call, or one the record cannot place) */
+int cplan_class_value_closed(Compiler *c, int id, int k, const char *nm, int mi, const struct ClassValueVis *q);
 /* An inherited Class#new on a constant receiver: SP_VIS_PUBLIC when
    admitted, the refusing visibility otherwise, -1 for any other target.
    Ask fresh during rewriting, as for cplan_const_user. */
@@ -2545,6 +2573,9 @@ int cplan_nil_scalar_boxed(Compiler *c, int id, const char *name, int recv, TyKi
    call `id` when the receiver is nil at runtime (same eligibility as
    cplan_nil_scalar_reach, without checking receiver nullability), or -1. */
 int cplan_nil_scalar_target(Compiler *c, int id, const char *name, TyKind rt);
+/* ...and the same for an == on an object (type rt) where NilClass's public == of the program has another type than
+   the object's own: both answers are boxed */
+int cplan_nil_object_eq_boxed(Compiler *c, int id, const char *name, TyKind rt);
 /* the most splats the boxed default arm spreads into Object's method */
 #define POLY_OBJ_SPREAD_MAX 8
 int cplan_nil_scalar_form_ok(Compiler *c, int id, const char *name);
@@ -2932,6 +2963,9 @@ int cplan_level_answers(Compiler *c, int id, int k, const char *name);
 typedef enum { CU_NONE, CU_RAISES, CU_RAISES_NAME, CU_GAP } CplanUnrouted;
 CplanUnrouted cplan_unrouted(Compiler *c, int id, char *owner, size_t cap, int *nil_answers);
 int refl_explicit_vis(const ClassInfo *k, const char *m);
+/* Does program class ci inherit qm from a reopened Object's own def, which its chain's tables do not reach (a class
+   that names no superclass)? 0 where an undef, a remove or a visibility word on the name makes it depend on the run. */
+int cplan_object_def_reaches(Compiler *c, int ci, const char *qm);
 int refl_builtin_vis(Compiler *c, int ci, const char *m, int inherit, int own, const char **owner);
 /* The builtin class at the root of program class ci's chain, whose rows answer the methods the program defines none of
    (refl_builtin_vis): Object unless the root names another, Struct or Data for theirs; NULL for a builtin or a module at
@@ -3410,6 +3444,7 @@ int cplan_instance_target(Compiler *c, int id, int cls, const char *sym, MethodL
 typedef enum { CP_IM_ABSENT, CP_IM_UNDEF, CP_IM_UNTOLD, CP_IM_ENTRY, CP_IM_COPIED, CP_IM_GUARD, CP_IM_BUILTIN, CP_IM_METHOD } CplanInstanceKind;
 /* In lookup order. A nonempty cell selects this arm at capture time.
    CP_IM_GUARD adds a required cell to the following builtin arm.
+   One without a cell ends the list: the method where no arm ahead of it was.
    An undef stops lookup, a remove falls through to the next owner.
    The first arm records whether falling off the chain reaches a builtin. */
 typedef struct {
@@ -3480,6 +3515,9 @@ int cplan_cmethod_later(Compiler *c, int id, int cls, const char *name);
    was made in, as Method#owner names it (*own_sg: on its singleton); -1 for
    none or not known. It asks for the versions ct_version_at does
    (elab_call_meet) and answers only where that meets one. */
+/* The def node of the one version of class method `name` that call id meets on class cls (its own or a class
+   above it), as the record answers where id runs: -2 where it surely meets none, -1 where the record cannot tell. */
+int cplan_cmethod_met_def(Compiler *c, int id, int cls, const char *name);
 int cplan_alias_holder(Compiler *c, int id, int cls, const char *name, int sg, int *own_sg);
 /* Does a method no version of the program's gives answer `name` on cls's side
    sg (LR_MAIN's, -1, is Object's): a builtin's, a Struct or Data member, a
@@ -3607,7 +3645,13 @@ int cplan_env_per_class_ok(Compiler *c, int id);
    only where the mixin has run. Answers are visibility masks (public 1,
    protected 2, private 4), or 0 for an absent method. A null output asks
    only whether the selector decides the answer. */
+/* Is method mi an instance method's version entry that ver_late_make builds again after the class facts, its
+   else arm then the absent fallback (Object's builtin, where no version has run)? */
+int cplan_entry_remade_late(const Compiler *c, int mi);
 int cplan_guarded_presence(Compiler *c, int cls, const char *name, int own, CplanCells *out);
+/* The module of a conditional include of class k's, one that may not run, whose def of sym is the copy the class
+   has of it (`class String; include M if c`); -1 where there is none, or a prepend that may not run defines it too */
+int cplan_guarded_include_module(Compiler *c, int k, const char *sym);
 /* ...of class cls's class method name, where a mixin that may not have run brings it: the cells a reader with no site
    tests (the switch a respond_to? of a run-time name takes, emit_class_value_responds_helper), for the visibilities
    mask counts; 0 where none are to be read, and the table answers */
@@ -3621,6 +3665,7 @@ typedef struct {
   CplanSendKind kind;
   int table;
   int arm, name_arg, guard, mi;  /* missing arm, symbol operand, guard and shareable method, or -1 */
+  int top;   /* arm is the call of the top-level defs' helper: the default, the table's too (dtb_top_route) */
 } CplanSendFallback;
 typedef struct { int skip, predicate, hold; const char *cls; } CplanSendRoute;  /* hold: the write the predicate reads, or -1 */
 CplanSendKind cplan_send_kind(Compiler *c, int id);
@@ -4321,14 +4366,17 @@ int cplan_class_answers_universal(Compiler *c, int k, const char *name);
    can supply a streaming helper. An undef takes the missing-call path. */
 typedef enum { RANGE_EACH_NATIVE = 1, RANGE_EACH_RUBY, RANGE_EACH_MISSING } RangeEachPlan;
 RangeEachPlan cplan_range_each(Compiler *c, int id);
-/* Each version of the iterator reached by a shared Enumerable helper.
+/* Each version of the iterator reached by a shared Enumerable helper: of
+   Range's, or of a class of the program that defines its #each again.
    The caller uses a packed collector when more than one shape can run
    and frees arms after synthesizing the helpers. */
 typedef struct {
   int n, cell;
+  int lacks;   /* 1 + the class whose object a call may meet before the first version is made, 0 for none */
   struct { int scope, value; } *arms;
 } RangeEachVersions;
 void cplan_range_each_versions(Compiler *c, int ci, RangeEachVersions *out);
+int cplan_each_yield_scopes(Compiler *c, int ci, int **out);
 int cplan_range_each_call(Compiler *c, const RangeEachVersions *plan, int call);
 int cplan_range_each_source(Compiler *c, int mi);
 int cplan_range_each_deferred(Compiler *c, int id);

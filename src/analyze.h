@@ -216,6 +216,13 @@ void prog_file_scopes(Compiler *c);
 void prog_refuse_loads(Compiler *c);
 void prog_refuse_nested_lambda_returns(Compiler *c);
 void prog_settle_files(Compiler *c);
+/* The files a load of file t runs (mark), whether running them may raise a LoadError, and the constant an
+   autoload whose load runs file f registers (guard_autoload_load_errors) */
+void prog_load_closure(Compiler *c, int t, unsigned char *mark);
+int prog_file_of_node(const NodeTable *nt, int node);   /* the graph file a node is in, -1 for none */
+int prog_files_may_raise_load_error(Compiler *c, const unsigned char *mark);
+int prog_autoload_may_raise_load_error(Compiler *c, int ld);
+int prog_autoload_const_of_file(Compiler *c, int f, char *buf, size_t bn);
 /* Is node in a required file prog_settle_files dropped, as no live require
    reaches it? */
 int prog_node_in_dropped_file(Compiler *c, int node);
@@ -277,6 +284,7 @@ const int *elab_node_parents(Compiler *c, int *n);
    `refine` only), and the environment of node id (an index into Compiler.rf_envs, 0 for none) */
 void rf_stamp(Compiler *c);
 void rf_drop_unactivated(Compiler *c);
+void rf_raise_conditional(Compiler *c);
 int rf_env_of(Compiler *c, int id);
 int prog_stmt_call_executable(Compiler *c, int node, int ci);
 int prog_sclass_call_executable(Compiler *c, int node);
@@ -406,12 +414,16 @@ typedef struct {
   unsigned char multi;  /* a self-receiver definer in an inherited class method recorded on each class self may be: its cell write selects by self's class */
   unsigned char unread; /* an opaque entry's: it may define only for a definer whose name the record cannot read (lr_opaque_unread) */
   unsigned char inherited; /* LR_VIS repeating inherited visibility leaves no local forwarding entry */
+  unsigned char word_makes; /* a class-side LR_VIS ahead of any entry of its class: 1 it makes one, 2 it repeats what the class inherits, 3 not
+                               known, 0 not asked yet (lr_run_vis) */
   unsigned char ordered_remove; /* Readers can observe only a prefix of this removal. */
   unsigned char alias_snapshot; /* LR_ALIAS_PENDING until resolved, LR_ALIAS_CELL for a run-time copy. */
   int capture_scope;   /* Addressable accessor body for instance_method and super_method. */
   int edit_hook;       /* The hook call for a later name of an attr, removal or undef, or 0.
                            Earlier hooks run before this name's version is written. */
   int kept_source;      /* Unique later def copied by a kept singleton alias, node + 1. */
+  unsigned char kword;  /* An entry in Object's table of a visibility word in a reopened Kernel's body that is not a
+                           statement of the body (`1.times { private :m }`, lr_kernel_word_on_copy): Kernel's word. */
 } LrDef;
 enum { LR_ALIAS_PENDING = 1, LR_ALIAS_CELL };
 enum { LR_UNPLACED_LATER = 2 };   /* LrDef.unplaced */
@@ -437,8 +449,11 @@ typedef enum { LR_INCLUDE, LR_EXTEND, LR_PREPEND, LR_SG_PREPEND } LrMixKind;   /
    is no point the call runs at. may: it may not run where its
    statement does (a body in a value in a rescued begin, behind a part
    that may raise, lr_nested_body), as a may LrDef of LR_MAY_IN;
-   elab_mixin_may reads it with the statement's. */
-typedef struct { int node, kind, mod, ref; unsigned char dup, cond, applied; int open; unsigned char early, unplaced, may; int body; } LrMixin;
+   elab_mixin_may reads it with the statement's. asked: code that may ask
+   whether the class has the module, or call one of its methods on the
+   class's objects, runs ahead of it in the body that made the class
+   (lr_asked_settle). */
+typedef struct { int node, kind, mod, ref; unsigned char dup, cond, applied; int open; unsigned char early, unplaced, may, asked; int body; } LrMixin;
 typedef enum { ELAB_GVAR, ELAB_MAIN_IVAR, ELAB_CONST } ElabVar;
 struct HostStep;
 /* ELAB_UNKNOWN for an unresolved receiver, ELAB_YES for possible shadowing on a resolved chain. */
@@ -530,6 +545,22 @@ enum { EMC_NONE, EMC_STOP, EMC_MAIN, EMC_CORE, EMC_EXTEND, EMC_PREPEND, EMC_OWN,
 int elab_main_chain_at(Compiler *c, const char *name, LoadPoint p, int from_object, const LrDef **out, int *step);
 /* Did a removal clear this exact instance table entry by p? */
 int elab_own_removed_at(Compiler *c, int cls, const char *name, LoadPoint p);
+/* Has an undef on cls's own slot of name run by p, with no version of the name since (elab_own_removed_at's ask,
+   for an undef)? */
+int elab_own_undef_at(Compiler *c, int cls, const char *name, LoadPoint p);
+/* Does cls's own instance history of name hold an undef or a removal, at any point (1 where the record is not made
+   yet)? */
+int elab_own_has_undef(Compiler *c, int cls, const char *name);
+/* May any class's or module's own history of name hold an undef or a removal (elab_own_has_undef of some class; 1
+   where the record is not made yet)? */
+int elab_name_may_be_gone(Compiler *c, const char *name);
+/* Does cls's own instance history of name hold an undef or a removal that runs inside a call (a receiver, an
+   argument or a block: `"x".upcase((class String; undef upcase; end; 1))`), or one the record does not place? A
+   query at a point may not order it. */
+int elab_own_undef_in_call(Compiler *c, int cls, const char *name);
+/* Does some class or module prepend module m, itself or through one that brings it (1 where the record is not made
+   yet)? */
+int elab_mod_prepended(Compiler *c, int m);
 /* The undef or removal leaving no method of the program at p, including
    mixins. Only an undef stops lookup before a builtin ancestor. */
 const LrDef *elab_instance_removal_at(Compiler *c, int cls, const char *name, LoadPoint p);
@@ -545,6 +576,7 @@ int elab_method_at(Compiler *c, int cls, const char *name, int sg, LoadPoint p, 
    class cls (-1: any)? Such a version is in no history yet, so elab_method_at answers past it; a body that ran before
    the point may have replaced the method it answers */
 int elab_name_body_held(Compiler *c, const char *name, int cls);
+int elab_name_body_any(Compiler *c, const char *name, int cls);   /* ...or by one the record cannot follow, on any class */
 /* does a call of `name` on class cls at p meet an undef first on the class side: the class's own singleton, its
    extends' (a mixin's undef stops the lookup, as in CRuby), then its superclasses'? 0 also where the record cannot
    tell, or for p with no point */
@@ -559,6 +591,16 @@ int elab_word_meets_builtin(Compiler *c, int cls, const char *name, int node, in
 /* Has the load record recorded any LR_UNDEF entry for method `name`? O(1) presence filter so undef-only
    queries skip LoadPoint / chain work when `name` is never undefined in the program. */
 int elab_name_has_undef(const Compiler *c, const char *name);
+int elab_name_has_multi(const Compiler *c, const char *name);
+int elab_chain_has_unplaced(Compiler *c, int cls, const char *name);
+int elab_class_has_explicit_super(const Compiler *c, int cls);
+int elab_class_super_resolved(Compiler *c, int cls);
+int elab_super_is_unreopened_core(Compiler *c, int cls);
+typedef struct { char **v; int n, cap; char **cb; int ncb, ccb; } ElabMade;   /* the names class-body macros made, sorted */
+void elab_made_add(ElabMade *m, const char *name);
+int elab_made_has(const ElabMade *m, const char *name);
+void elab_made_free(ElabMade *m);
+int elab_code_may_redefine(Compiler *c, const char *name, int stmt, const ElabMade *made, const ElabMade *run);
 int elab_stmt_may_redefine(Compiler *c, const char *name, int stmt);   /* may stmt, run, make a def of name (a statement a macro's run leaves as written) */
 int elab_stmt_sends_computed(Compiler *c, int stmt);   /* ...reach a send of a computed name, which may write any variable */
 /* ...and whether the program gives cls's instance side a method `name` of its own at p, or through a prepend: what shadows the class's own core method (an ancestor's, a Numeric's or Object's, does not, nor an include's); ELAB_YES also for one removed, ELAB_UNKNOWN for one that may not have run (under a condition) */
@@ -612,6 +654,8 @@ int elab_history_open(Compiler *c, int cls, int sg, const char *name);
 /* ...does cls's own history of `name` hold a visibility word (`private :name`, a section), whose cell
    the run writes? */
 int elab_history_vis_word(Compiler *c, int cls, int sg, const char *name);
+/* Is main's def `name` private from each entry the record has of it, with no word elsewhere that may change it? */
+int elab_main_always_private(Compiler *c, const char *name);
 /* Does a placed visibility word for name's instance method stand in a class on cls's chains (cls, its superclasses,
    its descendants) or a module that may be mixed into one of them (onto an object too), past Object's and main's? */
 int elab_chain_vis_word(Compiler *c, int cls, const char *name);
@@ -865,6 +909,8 @@ int elab_method_defs_only(Compiler *c, const char *name);
 int elab_module_has_method(Compiler *c, int mod, const char *nm);
 /* does class cls's own body undef or remove name */
 int elab_removes_name(Compiler *c, int cls, const char *name);
+/* Does class cls, or a module it includes or prepends, undef instance method name, wherever that runs? */
+int elab_class_undefs(Compiler *c, int cls, const char *name, unsigned char *memo);
 /* Can a module included or prepended by cls supply name through its chain? */
 int elab_mixin_has_method(Compiler *c, int cls, const char *name);
 /* Include the full superclass chain and implicit Object tail. */
@@ -1062,6 +1108,13 @@ int elab_mixin_may_not_run(const LrMixin *m);   /* under a condition, after one 
    body that did not make cls (a reopening, `K.include(M)`), which a query on cls itself (`K.ancestors`, `K < M`) can
    run ahead of with no object of cls */
 int elab_mixin_anc_late(Compiler *c, int cls, const LrMixin *m);
+/* Does a superclass of class cls surely have module mod, and its methods (elab_mixin_lost), where statement stmt runs?
+   asked: only where code ahead of an
+   include or prepend among the superclasses' may ask about it (LrMixin.asked) */
+int elab_super_mixed(Compiler *c, int cls, int mod, int stmt, int asked);
+/* Does class cls have module mod, by a mixin of its own or of a superclass, only by a prepend inside a prepended
+   module, whose methods the class gets no copy of? */
+int elab_mixin_lost(Compiler *c, int cls, int mod);
 /* Does the lookup of instance method nm on cls, from node, meet an include or prepend that may not run where its
    statement does (LrMixin.may: behind a part of its statement that may raise first) in a module that cls or a
    superclass mixes in, whose module brings nm, ahead of a def of the class that surely ran (lr_class_def_sure)? (One
@@ -1136,6 +1189,7 @@ int elab_version_on_singleton(Compiler *c, int cls, const char *name, int node);
    never where the program may keep a handler's Proc (at_exit's answer) and
    call it during the load. */
 typedef struct { LoadPoint from, to; unsigned char closed, wraps, never, post, after; } ElabWindow;
+typedef struct ClassValueVis { int may; ElabWindow w; } ClassValueVis;   /* cplan_class_value_vis */
 int elab_call_window(Compiler *c, int id, ElabWindow *w);
 /* is the def (a DefNode) made before call id can first run, in the order the load phase runs, so that every run of the call
    finds it? 0 where the record cannot say (a call in a closure that may run ahead of it, a def under a condition's window) */
@@ -1321,6 +1375,11 @@ int elab_history_first_unsure(Compiler *c, int cls, int sg, const char *name);
 /* class id (>= 0) whose cell write for version ev must be guarded by self's
    class (LrDef.multi), or -1 for an unconditional write */
 int elab_version_by_class(Compiler *c, const ElabVersion *ev);
+/* Does class cls undefine method name or give it a visibility in words of its own, each of which surely runs ahead of
+   every call on an object of cls? */
+int elab_closed_early(Compiler *c, int cls, const char *name);
+/* Is stmt a statement of the body that made class cls, with none ahead of it there that runs a call? */
+int class_body_starts_to(Compiler *c, int cls, int stmt);
 /* A direct definition in the class's original body, before the header
    or any earlier statement can run program code. */
 int elab_version_at_creation(Compiler *c, int cls, const ElabVersion *ev);
@@ -1383,6 +1442,11 @@ int elab_main_object_one_entry(Compiler *c, const char *name);
    calls, which the arm reads of the version's visibility cell. Asked once
    per version (LrDef.arm_vis). */
 int elab_version_vis(Compiler *c, const ElabVersion *ev);
+/* The visibility method `name` (a class method when sg) has for call id on class cls by a word of a subclass
+   (`public :m`, `public_class_method :m`) that changed the one it inherits: the nearest class on cls's chain with an
+   entry of the name holds words alone, which surely run, ahead of the call. That class then has an entry of its own,
+   which no later word of the parent changes. -1 for any other. */
+int elab_class_word_vis(Compiler *c, int cls, int sg, const char *name, int id);
 int elab_physical_version_vis(Compiler *c, const ElabVersion *ev);
 /* ...and the visibility words that write that cell (`public :m`, in the
    version's history or the one that is one table entry with it), by the
@@ -1706,6 +1770,7 @@ int elab_body_visibility_at(Compiler *c, int node);
 /* method `name`'s visibility on cls (singleton when sg) at p: SP_VIS_*,
    -1 when not known or not defined */
 int elab_method_vis_at(Compiler *c, int cls, const char *name, int sg, LoadPoint p);
+int elab_no_version_before(Compiler *c, int cls, const char *name, int sg, LoadPoint p);   /* no version at or before p */
 /* the visibility bit (1 public, 2 protected, 4 private) of main's own
    method `name` where node runs: a top-level def or alias, a method of
    Object's own; 0 where main has none there; -1 where the record cannot
@@ -1722,6 +1787,10 @@ int elab_main_def_live_at(Compiler *c, int node, const char *name);
    record places it: no method of the class's own of the name has been made there (an own method list leaves it out);
    0 where the record cannot tell */
 int elab_own_defs_all_after(Compiler *c, int cls, const char *name, int node);
+/* The visibility class method `name` has on cls over the whole of window w (elab_call_window): the last entry ahead of w
+   on the class's side of the chain, where a word equal to what its class inherits at the word makes none, as CRuby has
+   it; -1 where an entry inside w may change it, or the record cannot tell */
+int elab_cmethod_vis_over(Compiler *c, int cls, const char *name, const ElabWindow *w);
 /* ... when no change of it follows: elab_method_vis_at's answer at p, or -1
    where an entry of the name's histories along cls's superclass chain at or
    after p (one in another region too, whose order is not known, and an
@@ -1935,6 +2004,8 @@ int class_is_string_sub(Compiler *c, int k);   /* is class k below String (`clas
    written name. dedit_edit_call also checks possible argument values. */
 enum { DEDIT_UNDEF = 1, DEDIT_REMOVE, DEDIT_VIS, DEDIT_ALIAS, DEDIT_SDEF };
 int dedit_edit_call(Compiler *c, int id);
+/* The visibility names node v may hold, as bits 1 << BVIS_*; 0 when it may hold anything else. */
+int dedit_vis_values(Compiler *c, int v);
 int dedit_edit_used(Compiler *c);
 int dedit_shape(Compiler *c, int id, const char *name);
 int dedit_vis_any(Compiler *c);
@@ -1968,6 +2039,9 @@ int an_indexed_each_source(const NodeTable *nt, int recv);
    File.expand_path("...", __dir__) (malloc'd), or NULL. */
 char *an_library_read_path(Compiler *c, int nid);
 void an_node_dir(const NodeTable *nt, int id, char *dir, size_t cap);
+/* The builtin answer t of the call id on a boxed receiver, or TY_POLY where a
+   method of the name the receiver may reach answers another type. */
+TyKind an_poly_concrete(Compiler *c, int id, const char *name, TyKind t);
 
 /* Infer (and cache) the type of node `id`. Used during analysis; codegen
    reads the cached results via comp_ntype. */
@@ -2222,6 +2296,9 @@ int block_param_used_up(Compiler *c, int blk, const char *nm, int value);
    Kernel#loop rescues (analyze_util.c)? 0 only when nothing in it, nor any
    method it calls by name, can: its emitters then open no setjmp frame. */
 int loop_may_stop(Compiler *c, int loop_call);
+/* Before the types are inferred: mark each `loop` whose value is read and that a StopIteration may end, whose answer is
+   then that exception's result, so boxed. With no type known a call is any method's of its name, so none is missed. */
+void mark_stopped_loops(Compiler *c);
 /* The name of a numbered block parameter (`_1`..`_9`) on this parameters node:
    the slot its block owns (`B<n>_<tag>__1`). Every site that needs the name goes here. */
 const char *numbered_param_name(Compiler *c, int params_node, int idx);
@@ -2322,6 +2399,7 @@ int an_program_makes_bsearch_enum(Compiler *c);   /* Array#bsearch without a blo
 int an_program_makes_collector_enum(Compiler *c);   /* a blockless, argless map, select, index, ... anywhere */
 const char *enum_walk_name(Compiler *c, int id, int recv, const char *name);
 int an_each_collector_arm(Compiler *c, int id);   /* an `each { }` a collector's Enumerator takes as a proc */
+int an_enum_each_source(Compiler *c, int recv);   /* the Enumerator an `each { }` on recv walks, or -1 */
 int an_block_in_collector_arm(Compiler *c, int id); /* its block also runs as a proc beside the inline walk */
 int an_block_value_dropped(Compiler *c, int id); /* Ruby throws away every answer of call id's literal block */
 int an_blockless_chunk_raises(Compiler *c, int id);   /* a blockless chunk_while / slice_when: ArgumentError */
@@ -2339,6 +2417,9 @@ int an_zero_arg_builtin_shadowed(Compiler *c, const char *name, int argc);
    required keyword? */
 int def_params_all_optional(const NodeTable *nt, int pn);
 int an_user_recv_defines_method(Compiler *c, const char *name);
+/* Can a value the program makes answer lazy with a method of the program's (a class of it that has one is
+   instantiated, a module, a reopened builtin or the top level)? A boxed source's lazy chain fuses where not. */
+int an_lazy_user_live(Compiler *c);
 /* `<boxed>.binding.receiver` keeps the ordinary dispatch where a class of the
    program has a `binding` of its own: the fused read answers a Proc's
    alone (proc_binding_selves) */

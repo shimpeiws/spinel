@@ -189,6 +189,9 @@ void sp_File_put_char(sp_File *f, const char *s, size_t len);
 /* Access-mode checks retain closed-stream error precedence. */
 void sp_io_check_readable(sp_File *f);
 void sp_io_check_writable(sp_File *f);
+void sp_io_read_settle(sp_File *f);    /* before a write: nothing left of a buffered read */
+int sp_io_seek(sp_File *f, off_t off, int whence);   /* fseeko that leaves no buffer */
+void sp_io_write_settle(sp_File *f);   /* before a read or a seek: nothing left to write */
 int sp_io_fd_use(sp_File *f);         /* the descriptor, with a use of the handle held */
 void sp_io_fd_unuse(sp_File *f);      /* drop it; errno is kept */
 void sp_io_flush_for_size(sp_File *f); /* File#size's flush, raising as a write does */
@@ -632,7 +635,9 @@ sp_RbVal sp_io_popen_pid(sp_File *f);
 void sp_io_popen_duplex_pair(int fds[2]);
 sp_File *sp_io_popen_duplex_end(int fds[2], int i);
 sp_File *sp_File_reopen(sp_File *f, const char *path, const char *mode);
-sp_int sp_File_seek(sp_File *f, sp_int off, sp_int whence); /* #seek -- whence: 0=SET 1=CUR 2=END */
+sp_int sp_File_seek(sp_File *f, sp_int off, sp_int whence); /* #seek -- whence: 0=SET 1=CUR 2=END, or the system's SEEK_DATA / SEEK_HOLE */
+sp_int sp_File_seek_const(int hole);   /* IO::SEEK_DATA (0), SEEK_HOLE (1): lib/sp_cold.c */
+int sp_File_seek_defined(int hole);
 sp_int sp_File_tell(sp_File *f);       /* #tell / #pos -- ftello, -1 on closed */
 sp_int sp_File_rewind(sp_File *f);     /* #rewind */
 sp_bool sp_File_tty_p(sp_File *f);     /* #tty? / #isatty -- isatty(fileno) */

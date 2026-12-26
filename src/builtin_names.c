@@ -1117,7 +1117,7 @@ int builtin_comparable_owns(const char *cls, const char *m) {
    CRuby 4.0 lists them (Enumerable.public_instance_methods(false),
    instance_method(m).arity), less the ones a Method's wrapper does not
    serve yet, whose capture stays the NameError it was: the wrapper's body
-   call found no method (chunk, grep, grep_v, tally, and a Hash's
+   call found no method (chunk, and a Hash's
    collect_concat, drop_while, minmax_by and take_while), did not compile
    (each_with_object) or was refused (lazy), and cycle's raises
    NoMethodError. */
@@ -1131,6 +1131,7 @@ static const struct { const char *m; int a; } sp_enumerable_arity_tbl[] = {
   { "reverse_each", -1 }, { "select", 0 }, { "slice_after", -1 }, { "slice_before", -1 }, { "sort", 0 },
   { "sort_by", 0 }, { "sum", -1 }, { "take", 1 }, { "to_a", -1 }, { "to_h", -1 }, { "to_set", -1 }, { "uniq", 0 }, { "zip", -1 },
   { "chunk_while", 0 }, { "slice_when", 0 }, { "each_with_object", 1 },
+  { "tally", -1 }, { "grep", 1 }, { "grep_v", 1 },
   { NULL, 0 } };
 
 /* Method#arity of one of Enumerable's own methods */
@@ -2110,6 +2111,9 @@ BownKind builtin_owner_kind(const char *owner) {
   return BOWN_OTHER;
 }
 /* Does CRuby's method tables hold class or module name, in a library the program has? */
+int builtin_methods_named(const char *cls) {
+  return cls && (bmt_find(cls) || builtin_core_class_slot(cls) >= 0 || is_builtin_reopen_name(cls));
+}
 int builtin_table_known(const char *name) {
   const BuiltinMethodTable *t = bmt_find(name);
   return t && (t->flags & bmt_loaded());
@@ -3690,6 +3694,13 @@ static const LowerRow lower_rows[] = {
      CRuby does (nil, a callable and Float::INFINITY kept, any other to_int) */
   { LR_PRODUCE_SIZE, "produce", LR_RECV_CONST, "Enumerator", NULL, NULL, 1, 2, LR_KWHASH, 0, 0, 0,
     "__sp_produce_size", "builtins/enumerator_produce_size" },
+  /* sample(random: g), shuffle(random: g): the draws of a generator that is no Random */
+  { LR_RANDOM_DRAWS, "sample", LR_RECV_ANY, NULL, NULL, NULL, 1, 2, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
+  { LR_RANDOM_DRAWS, "shuffle", LR_RECV_ANY, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
+  { LR_RANDOM_DRAWS, "shuffle!", LR_RECV_ANY, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
 };
 #define LOWER_ROW_N ((int)(sizeof lower_rows / sizeof lower_rows[0]))
 
@@ -3868,6 +3879,12 @@ int is_plain_builtin_superclass(int id) {
   return r && (r->flags & (BC_PLAIN | BC_EXCEPTION)) != 0;
 }
 
+/* Has the builtin class of cls_id `id` a method m of its own? */
+int builtin_class_id_has(int id, const char *m) {
+  const BuiltinClass *r = builtin_class_by_id(id);
+  return r && builtin_method_known(r->name, m);
+}
+
 /* The reflection calls (is_method_name_reflection) whose name argument is
    a method they call (the send family) or hand on to be called later, with
    any block or none (Kernel#method and its kin, alias_method): all but the
@@ -3975,6 +3992,7 @@ int synth_stands_for(const char *name, int i, const char **proto) {
     { "__mmc to_r",      mmc_to_r,      1 },
     { "__mmc to_r?",     mmc_to_r,      1 },
     { "__mmc to_c",      mmc_to_c,      1 },
+    { "__to_win_enum#each",  to_enum_each,  (int)(sizeof to_enum_each / sizeof to_enum_each[0]) },
   };
   if (!name || i < 0) return 0;
   for (size_t k = 0; k < sizeof tbl / sizeof tbl[0]; k++) {

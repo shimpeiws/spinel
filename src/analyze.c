@@ -12602,6 +12602,9 @@ static int bam_resolve_imcap(Compiler *c, int id, int recv, BamPlan *p) {
        and calls a clone of the def whose self is that boxed value. */
     if (rdcap >= 0) {
       if (!sp_streq(c->classes[k].name, "Integer")) return 0;
+      /* (a conditional include's copy may not be included at the capture:
+         leave it to the guarded-copy path, not a boxed reopen clone) */
+      if (cplan_guarded_include_module(c, c->scopes[rdcap].class_id, sym) >= 0) return 0;
       int osg = 0;
       const char *ob = NULL;
       int oci = cplan_method_owner(c, -1, rdcap, 1, &osg, &ob);

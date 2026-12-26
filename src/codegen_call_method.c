@@ -1064,6 +1064,15 @@ static const char *method_wrapper_ident(Compiler *c, int mn, int mi, int unbound
     if (home >= 0 && name && (size_t)snprintf(buf, n, "@attr%d.%d#%s", home, m->is_cmethod, name) < n) return buf;
     return NULL;
   }
+  /* A reopened Integer method's unbound-capture wrapper (bam_reopen_poly):
+     each capture makes its own wrapper, so two captures of one def share the
+     owner and name identity, as the direct capture's function does. */
+  if (m && m->def_node >= 0 && nt_int(c->nt, m->def_node, "bam_reopen_poly", 0)) {
+    const char *bown = NULL;
+    bam_owner(c, mi, &bown);
+    if (sym && bown && (size_t)snprintf(buf, n, "%s#%s", bown, sym) < n) return buf;
+    return NULL;
+  }
   /* (Class#new on a class of the program, bam_class_new's wrapper: one method, whichever class's Method it is) */
   if (bam_ctor_class(c, mi) >= 0) { snprintf(buf, n, "Class#new"); return buf; }
   if (!sym || cplan_method_owner(c, mn, mi, unbound, &(int){0}, &bn) >= 0 || !bn) return NULL;
@@ -1546,6 +1555,16 @@ static void emit_poly_owner_by_recv(Compiler *c, int mi, int site, const char *s
   /* (an Object's owner is the last arm's, and an arm of the same owner is left to it) */
   const char *fb = poly_owner_of("Object", sym);
   buf_puts(b, "(");
+  /* (a Class value's own class method is its class's, as emit_wrapper_cmethod_desc names it) */
+  int nk = 0;
+  const PolyCand *ks = site >= 0 ? wrapper_cmethod_classes(c, sym, &nk) : NULL;
+  for (int i = 0; i < nk; i++) {
+    int k = ks ? ks[i].cls : i, cm = cplan_cmethod_target(c, site, k, sym, CT_CAPTURE);
+    if (cm < 0) continue;
+    buf_printf(b, "(_t%d.tag == SP_TAG_CLASS && _t%d.cls_id == %d) ? ", tbr, tbr, k);
+    emit_method_owner_class(c, -1, cm, 0, b);
+    buf_puts(b, " : ");
+  }
   const char *cown = class_value_builtin_owner(c, mi, sym);
   if (cown && !(fb && sp_streq(cown, fb))) {
     buf_printf(b, "_t%d.tag == SP_TAG_CLASS ? ", tbr);
@@ -1663,7 +1682,8 @@ static void emit_method_desc_args(Compiler *c, int mn, int mi, int from, const c
     emit_def_fact(c, mi, source_line_fact, NULL, b);
     return;
   }
-  if (bam_poly_wrapper(c, mi) || method_source_pos(c, mi, &file, &line) <= 0) {
+  if ((bam_poly_wrapper(c, mi) && !(c->scopes[mi].def_node >= 0 && nt_int(c->nt, c->scopes[mi].def_node, "bam_reopen_poly", 0))) ||
+      method_source_pos(c, mi, &file, &line) <= 0) {
     buf_puts(b, ", NULL, (sp_int)0");
     return;
   }

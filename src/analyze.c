@@ -11878,6 +11878,9 @@ static int bam_dyn_class_cmethod(Compiler *c, int id, int recv) {
   const char *sym = method_sym_arg(c, id);
   if (!sym || !sym[0] || sym[0] == '_' || nt_is_const_ref_kind(nt_kind(c->nt, recv)) || nt_kind(c->nt, recv) == NK_SelfNode) return 0;
   if (class_recv_static_ci(c, recv) >= 0) return 0;
+  /* (an instance variable every store gives one class binds that class's method, method_obj_lookup) */
+  int ik = class_ivar_static_ci(c, recv);
+  if (ik >= 0 && call_target(c, id, ik, sym, CT_CAPTURE | CT_CMETHOD, NULL) >= 0) return 0;
   return cplan_any_cmethod_at(c, -1, sym);
 }
 
@@ -12144,6 +12147,8 @@ static int desugar_builtin_method_obj(Compiler *c) {
     const char *sub_bcls = NULL;   /* a builtin subclass's instance: the builtin whose method the name is */
     int native_ci = -1;   /* a package's native class whose binding answers the name (bam_native_arity) */
     TyKind rt;
+    int imcap_reopen_int = -1;   /* (an Integer reopen's def captured unbound: its wrapper calls a boxed-self clone) */
+    const char *imcap_reopen_owner = NULL;
     if (imcap) {
       /* Klass.instance_method(:sym): the receiver names the class whose
          INSTANCE method sym is, so the wrapper's __bam_r is one of its
@@ -12186,10 +12191,31 @@ static int desugar_builtin_method_obj(Compiler *c) {
            mixin's def gives only later has to make where the record places
            it (its NameError), not here */
         if (k < 0 || k >= c->nclasses || !c->classes[k].is_builtin_const) continue;
-        if (call_target(c, id, k, sym, CT_CAPTURE, NULL) >= 0) continue;
+        { int rdcap = call_target(c, id, k, sym, CT_CAPTURE, NULL);
+          /* a reopened Integer method is still a method of Integer's values:
+             a fixnum or a boxed Bignum. Its wrapper takes the receiver boxed
+             and calls a clone of the def whose self is that boxed value. */
+          if (rdcap >= 0) {
+            if (!sp_streq(c->classes[k].name, "Integer")) continue;
+            int osg = 0;
+            const char *ob = NULL;
+            int oci = cplan_method_owner(c, -1, rdcap, 1, &osg, &ob);
+            /* (a method a module mixed into Integer defines keeps its direct
+               capture: it is not a def of Integer's own, and its owner is the
+               module) */
+            if (oci >= 0 && oci != k) continue;
+            imcap_reopen_int = rdcap;
+            imcap_reopen_owner = oci >= 0 && oci < c->nclasses && c->classes[oci].name ? c->classes[oci].name : ob;
+          } }
         int bid = builtin_class_id(c->classes[k].name);
-        if (!bid || !builtin_id_has_instance_method(bid, sym)) continue;
+        if (imcap_reopen_int < 0 && (!bid || !builtin_id_has_instance_method(bid, sym))) continue;
         rt = infer_builtin_self(c, k);
+        /* Integer has two representations: an immediate fixnum (TY_INT) and a
+           boxed Bignum (TY_BIGINT). A method captured unbound must take
+           either as its receiver, so its wrapper takes the receiver boxed
+           (poly self), as an Object or Numeric reopen's does: a TY_INT self
+           slot read a bound Bignum's pointer as a machine integer. */
+        if (rt == TY_INT) rt = TY_POLY;
         /* a builtin class with no value of its own kind keeps none in an object struct of its name either (no
            sp_Struct, no sp_Regexp): a Regexp's receiver is the regex value, and a Struct's an instance of a class
            Struct.new made, whatever its class -- boxed. `Struct.instance_method(:size)` declared its wrapper's
@@ -12485,6 +12511,9 @@ static int desugar_builtin_method_obj(Compiler *c) {
       /* (a def the program gave TrueClass or FalseClass is that class's) */
       if (rt == TY_BOOL && reopen_def && !owner_name) owner_name = c->classes[c->scopes[reopen_scope].class_id].name;
       if (!owner_name && sub_bcls) owner_name = builtin_super_owner(bcls, sym, 0);
+      /* (a reopened Integer method captured unbound: the owner is the class
+         or module its def belongs to, Integer itself or a mixed-in module) */
+      if (!owner_name && imcap_reopen_int >= 0) owner_name = imcap_reopen_owner ? imcap_reopen_owner : "Integer";
       /* (a private one, `Array.instance_method(:initialize)`: the class or module the private method facts
          name, and its arity) */
       const char *pcls = bcls ? bcls : rt == TY_REGEX ? "Regexp" : rt == TY_EXCEPTION ? bam_exc_new_class(nt, recv) : NULL;
@@ -12669,6 +12698,43 @@ static int desugar_builtin_method_obj(Compiler *c) {
       int elem = ast_call(nt, rread, "[]", zargs);
       rread = elem;
     }
+    /* A reopened Integer method captured unbound: the wrapper calls a private
+       clone of that def whose self is the boxed receiver, so a fixnum and a
+       Bignum both run (the def's own scope takes a machine Integer only). */
+    int hcall = 0, hdef_src = -1;
+    char hname[48] = "";
+    if (imcap_reopen_int >= 0) {
+      int hdef0 = c->scopes[imcap_reopen_int].def_node;
+      hdef_src = hdef0;
+      snprintf(hname, sizeof hname, "__bam_s_%s", comp_node_tag(c, id));
+      int hdef = hdef0 >= 0 ? bam_boxed_reopen_clone(c, hdef0, hname) : -1;
+      if (hdef >= 0) {
+        int hbody = nt_ref(nt, hdef, "body");
+        Scope *hs = comp_scope_new(c, hname, hdef);
+        elab_names_add(c, hname);
+        hs->class_id = -1; comp_touch_scope_shape(c, hs->idx);
+        hs->body = hbody; comp_touch_scope(hs->idx);
+        int hidx = c->nscopes - 1;
+        collect_def_params(c, hdef, hs);
+        comp_grow_node_arrays(c);
+        walk_scope(c, hbody, hidx, -1);
+        /* (the block-aware mark ran before this wrapper existed: a clone
+           whose body yields, or asks block_given?, yields too) */
+        { int root = hbody, hn = 0, hy = 0;
+          int *hids = nt_subtree_ids(nt, &root, 1, &hn);
+          for (int j = 0; hids && j < hn && !hy; j++) {
+            NodeKind hk = nt_kind(nt, hids[j]);
+            if (hk == NK_YieldNode) hy = 1;
+            else if (hk == NK_CallNode && nt_ref(nt, hids[j], "receiver") < 0) {
+              const char *hm = nt_str(nt, hids[j], "name");
+              if (hm && (sp_streq(hm, "block_given?") || sp_streq(hm, "iterator?"))) hy = 1;
+            }
+          }
+          free(hids);
+          if (hy) { c->scopes[hidx].yields = 1; comp_touch_scope(hidx); } }
+        hcall = 1;
+      }
+    }
     int call = nt_new_node(nt, "CallNode");
     /* An Array's or String's slice is its [] (the one method under two
        names), which the splat of a run-time length reaches by that count
@@ -12676,14 +12742,28 @@ static int desugar_builtin_method_obj(Compiler *c) {
        whose keys are any number, so `a.method(:slice)` called with one and
        with two arguments put the splatted array in the index slot. */
     int slice_alias = nfwd == BAM_VARIADIC && sp_streq(sym, "slice") && !poly_self && slice_recv;
-    nt_node_set_str(nt, call, "name", slice_alias ? "[]" : sym);
-    nt_node_set_ref(nt, call, "receiver", rread);
+    nt_node_set_str(nt, call, "name", hcall ? hname : slice_alias ? "[]" : sym);
+    nt_node_set_ref(nt, call, "receiver", hcall ? -1 : rread);
     if (name_is_plain_setter(sym)) nt_set_attr_write(nt, call, 1);   /* `__bam_r.attr = __bam_a` */
     /* a Method calls its method whatever its visibility, as send does */
     nt_set_ignore_visibility(nt, call, 1);
-    if (main_sg || bsm) nt_mark_builtin_call(nt, call);   /* the builtin's, whatever Object's (or the class's) table holds */
-    if (nt_int(nt, id, "dyn_of", -1) >= 0) nt_node_set_int(nt, call, "dyn_arm", 1);
-    if (cargs >= 0) nt_node_set_ref(nt, call, "arguments", cargs);
+    if (hcall) {
+      /* the boxed receiver becomes the clone's leading `__self` argument */
+      int an = 0; const int *av = cargs >= 0 ? nt_arr(nt, cargs, "arguments", &an) : NULL;
+      int *na = (int *)malloc(sizeof(int) * (size_t)(an + 1));
+      if (na) {
+        na[0] = rread;
+        for (int j = 0; j < an; j++) na[j + 1] = av[j];
+        int hargs = nt_new_node(nt, "ArgumentsNode");
+        if (hargs >= 0) { nt_node_set_arr(nt, hargs, "arguments", na, an + 1); nt_node_set_ref(nt, call, "arguments", hargs); }
+        free(na);
+      }
+    }
+    else {
+      if (main_sg || bsm) nt_mark_builtin_call(nt, call);   /* the builtin's, whatever Object's (or the class's) table holds */
+      if (nt_int(nt, id, "dyn_of", -1) >= 0) nt_node_set_int(nt, call, "dyn_arm", 1);
+      if (cargs >= 0) nt_node_set_ref(nt, call, "arguments", cargs);
+    }
     /* (a boxed receiver's too, where no class of the program's defines the name) */
     if (!priv_wrap && poly_self && rt == TY_POLY && !binop && builtin_private_method("Object", sym) &&
         !an_user_defines_method(c, sym)) priv_wrap = 1;
@@ -12795,6 +12875,8 @@ static int desugar_builtin_method_obj(Compiler *c) {
        C (nil) and some in Ruby (an `<internal:...>` pair, method_source_pos) */
     if (accessor) nt_node_set_int(nt, def, "bam_accessor", 1);
     if (attr_decl >= 0) nt_node_set_int(nt, def, "bam_src", attr_decl);
+    if (hcall && hdef_src >= 0) nt_node_set_int(nt, def, "bam_src", hdef_src);
+    if (hcall) nt_node_set_int(nt, def, "bam_reopen_poly", 1);
     /* its #owner: the accessor's class, or the builtin's (bam_owner) */
     if (owner_ci >= 0) nt_node_set_int(nt, def, "bam_owner_ci", owner_ci + 1);
     else if (owner_name) nt_node_set_str(nt, def, "bam_owner", owner_name);
@@ -12844,18 +12926,18 @@ static int desugar_builtin_method_obj(Compiler *c) {
          resolution already answers the capture's def for it, so it is left
          unpinned */
       int bci = c->scopes[brt].class_id;
-      if (bci >= 0 && !comp_class_is_module(c, &c->classes[bci])) {
+      if (!hcall && bci >= 0 && !comp_class_is_module(c, &c->classes[bci])) {
         cplan_ver_pin(c, call, brt);
         if (bcall >= 0) cplan_ver_pin(c, bcall, brt);
       }
     }
-    else if (brt == -1 && !accessor && nt_str(nt, def, "bam_classes")) {
+    else if (brt == -1 && !hcall && !accessor && nt_str(nt, def, "bam_classes")) {
       nt_mark_builtin_call(nt, call);
       if (bcall >= 0) nt_mark_builtin_call(nt, bcall);
     }
     /* ...and so does a boxed receiver of a class of the program: each class's arm runs the def its capture meets
        (cplan_capture_class_arms), not the version a later def or prepend gives the name */
-    if (poly_self && brt == -1 && !accessor) bam_pin_class_arms(c, id, sym, call, bcall);
+    if (poly_self && brt == -1 && !hcall && !accessor) bam_pin_class_arms(c, id, sym, call, bcall);
     comp_grow_node_arrays(c);
     walk_scope(c, body, ws_idx, -1);
     /* the block lane's min(n) { } or max(n) { }: the comparator's sort the enum-chain row lowers it to, as for a
